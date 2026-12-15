@@ -33,6 +33,7 @@ public sealed partial class StorageService
 
         using var cmd = conn.CreateCommand();
         cmd.CommandText = """
+            PRAGMA journal_mode=WAL;
             CREATE TABLE IF NOT EXISTS daily_stats (
                 date TEXT PRIMARY KEY,
                 total_keys INTEGER NOT NULL DEFAULT 0,

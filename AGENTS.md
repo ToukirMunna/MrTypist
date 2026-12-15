@@ -37,3 +37,7 @@
 - `dotnet test`: Mandatory for `Domain/` engines and calculators.
 - `dotnet build -c Release`: Mandatory after UI/XAML or project changes.
 - Test Inviolability: Existing tests are immutable. NEVER delete, weaken, or comment out existing tests/assertions to make builds pass.
+
+### 8. Git & GitHub Protocol
+- Always `git add`, `git commit`, and `git push` to `main` automatically whenever an implemented change or fix is completed (never on pure Q&A/discussion).
+

@@ -57,6 +57,7 @@ public sealed class TestViewModel : ObservableObject
     public string LiveAccuracy { get => _liveAccuracy; private set => SetProperty(ref _liveAccuracy, value); }
     public string TimerDisplay { get => _timerDisplay; private set => SetProperty(ref _timerDisplay, value); }
     public bool IsFinished { get => _isFinished; private set => SetProperty(ref _isFinished, value); }
+    public bool IsActive => _engine.IsStarted && !_engine.IsFinished;
     public TestResult? LastResult { get => _lastResult; private set => SetProperty(ref _lastResult, value); }
     public string WeakKeysSummary { get => _weakKeysSummary; private set => SetProperty(ref _weakKeysSummary, value); }
 
