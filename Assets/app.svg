@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <!-- Outer rounded badge -->
+  <rect x="12" y="12" width="232" height="232" rx="52" fill="#1A1C1E" stroke="#2F333B" stroke-width="6"/>
+  <!-- Keycap bottom skirt -->
+  <rect x="44" y="52" width="168" height="156" rx="28" fill="#121316" stroke="#2F333B" stroke-width="4"/>
+  <!-- Keycap top face -->
+  <rect x="44" y="44" width="168" height="142" rx="26" fill="#222428" stroke="#34D399" stroke-width="5"/>
+  <!-- Geometric 'T' glyph -->
+  <rect x="78" y="80" width="76" height="16" rx="4" fill="#F9FAFB"/>
+  <rect x="108" y="80" width="16" height="72" rx="4" fill="#F9FAFB"/>
+  <!-- Emerald typing caret -->
+  <rect x="164" y="76" width="12" height="80" rx="6" fill="#34D399"/>
+</svg>
