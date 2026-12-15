@@ -15,6 +15,8 @@ public sealed class KeyboardHook : IDisposable
     private const int WM_KEYUP = 0x0101;
     private const int WM_SYSKEYDOWN = 0x0104;
     private const int WM_SYSKEYUP = 0x0105;
+    private const int VK_PROCESSKEY = 0xE5;
+    private const int VK_PACKET = 0xE7;
 
     private delegate IntPtr LowLevelKeyboardProc(int nCode, IntPtr wParam, IntPtr lParam);
 
@@ -48,7 +50,12 @@ public sealed class KeyboardHook : IDisposable
 
             if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN)
             {
-                if (_pressedKeys.Add(vkCode) && TryClassifyKey(vkCode, out KeyCategory category))
+                // VK_PACKET (0xE7) is used by Unicode IMEs (e.g. Avro); each packet is a distinct character.
+                if (vkCode == VK_PACKET)
+                {
+                    KeyPressed?.Invoke(KeyCategory.Letter);
+                }
+                else if (_pressedKeys.Add(vkCode) && TryClassifyKey(vkCode, out KeyCategory category))
                 {
                     KeyPressed?.Invoke(category);
                 }
@@ -82,6 +89,11 @@ public sealed class KeyboardHook : IDisposable
         if (vk is 0x20 or 0x0D or 0x09) // Space, Enter, Tab
         {
             category = KeyCategory.Whitespace;
+            return true;
+        }
+        if (vk == VK_PROCESSKEY)
+        {
+            category = KeyCategory.Letter;
             return true;
         }
         if ((vk >= 0x6A && vk <= 0x6F) || (vk >= 0xBA && vk <= 0xC0) || (vk >= 0xDB && vk <= 0xDF) || vk == 0xE2)
