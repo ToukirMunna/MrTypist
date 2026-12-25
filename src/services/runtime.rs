@@ -1,0 +1,484 @@
+use crate::domain::{KeyCategory, TypingStats, TypingTracker};
+use crate::services::foreground_app::ForegroundAppService;
+use crate::services::hud::{HudWindow, HUD_CMD_HIDE, HUD_CMD_OPEN, HUD_CMD_RESET, HUD_CMD_TOGGLE_STATS};
+use crate::services::keyboard_hook;
+use crate::services::settings::AppSettings;
+use crate::services::storage::StorageService;
+use crate::services::theme_service::Palette;
+use crate::services::tray::{TrayIcon, CMD_EXIT, CMD_OPEN_MAIN, CMD_TOGGLE_HUD, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_TRAY_CALLBACK};
+use crate::services::win32::{
+    restore_and_show_window, to_wide, DefWindowProcW, DispatchMessageW, GetCurrentThreadId,
+    GetMessageW, GetModuleHandleW, KillTimer, PostMessageW, PostThreadMessageW, SetTimer,
+    TranslateMessage, DWORD, HBRUSH, HCURSOR, HICON, HINSTANCE, HMENU, HWND, LPARAM, LRESULT, MSG,
+    UINT, WPARAM,
+};
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::{self, JoinHandle};
+
+const WM_COMMAND: UINT = 0x0111;
+const WM_TIMER: UINT = 0x0113;
+const WM_QUIT: UINT = 0x0012;
+const WM_LBUTTONDOWN: UINT = 0x0201;
+const WM_RBUTTONUP_MSG: UINT = 0x0205;
+const WM_EXITSIZEMOVE: UINT = 0x0232;
+const WM_SYNC_HUD: UINT = 0x8002;
+const TIMER_UI_TICK: usize = 1;
+const TIMER_FLUSH_DB: usize = 2;
+
+#[derive(Default)]
+struct PersistedCursor {
+    keys: i32,
+    bk: i32,
+    letters: i32,
+    digits: i32,
+    punct: i32,
+    ws: i32,
+    active_sec: f64,
+}
+
+pub struct SharedState {
+    pub tracker: Mutex<TypingTracker>,
+    pub settings: Mutex<AppSettings>,
+    pub storage: StorageService,
+    pub fg_app: Mutex<ForegroundAppService>,
+    pub pending_app_keys: Mutex<HashMap<String, i32>>,
+    pub latest_stats: Mutex<TypingStats>,
+    pub main_hwnd: AtomicIsize,
+    pub bg_thread_id: AtomicU32,
+    pub msg_hwnd: AtomicIsize,
+    pub egui_ctx: Mutex<Option<eframe::egui::Context>>,
+    pub show_main_requested: AtomicBool,
+    pub quit_requested: AtomicBool,
+    cursor: Mutex<PersistedCursor>,
+}
+
+impl SharedState {
+    pub fn new(settings: AppSettings, storage: StorageService) -> Arc<Self> {
+        Arc::new(Self {
+            tracker: Mutex::new(TypingTracker::new()),
+            settings: Mutex::new(settings),
+            storage,
+            fg_app: Mutex::new(ForegroundAppService::new()),
+            pending_app_keys: Mutex::new(HashMap::new()),
+            latest_stats: Mutex::new(TypingStats::default()),
+            main_hwnd: AtomicIsize::new(0),
+            bg_thread_id: AtomicU32::new(0),
+            msg_hwnd: AtomicIsize::new(0),
+            egui_ctx: Mutex::new(None),
+            show_main_requested: AtomicBool::new(false),
+            quit_requested: AtomicBool::new(false),
+            cursor: Mutex::new(PersistedCursor::default()),
+        })
+    }
+
+    pub fn notify_hud_changed(&self) {
+        let hwnd = self.msg_hwnd.load(Ordering::Relaxed);
+        if hwnd != 0 {
+            unsafe {
+                PostMessageW(hwnd, WM_SYNC_HUD, 0, 0);
+            }
+        }
+    }
+
+    pub fn request_show_main(&self) {
+        self.show_main_requested.store(true, Ordering::SeqCst);
+        let hwnd = self.main_hwnd.load(Ordering::Relaxed);
+        if hwnd != 0 {
+            restore_and_show_window(hwnd);
+        }
+        if let Some(ctx) = self.egui_ctx.lock().unwrap().as_ref() {
+            ctx.request_repaint();
+        }
+    }
+
+    pub fn request_quit(&self) {
+        self.quit_requested.store(true, Ordering::SeqCst);
+        self.flush_to_db();
+        self.settings.lock().unwrap().save();
+        if let Some(ctx) = self.egui_ctx.lock().unwrap().as_ref() {
+            ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Close);
+            ctx.request_repaint();
+        }
+    }
+
+    pub fn reset_session(&self) {
+        let stats = {
+            let mut tr = self.tracker.lock().unwrap();
+            tr.reset();
+            tr.get_stats()
+        };
+        *self.latest_stats.lock().unwrap() = stats;
+        self.notify_hud_changed();
+    }
+
+    pub fn flush_to_db(&self) {
+        let stats = self.tracker.lock().unwrap().get_stats();
+        let sec_delta = {
+            let mut cur = self.cursor.lock().unwrap();
+            if stats.total_keys < cur.keys {
+                *cur = PersistedCursor::default();
+            }
+            let keys_delta = (stats.total_keys - cur.keys).max(0);
+            let sd = (stats.active_seconds - cur.active_sec).max(0.0);
+            if keys_delta > 0 || sd > 0.0 {
+                self.storage.record_activity_delta(
+                    keys_delta,
+                    (stats.backspace_count - cur.bk).max(0),
+                    sd,
+                    stats.peak_wpm,
+                    stats.avg_wpm,
+                    (stats.letters_count - cur.letters).max(0),
+                    (stats.digits_count - cur.digits).max(0),
+                    (stats.punctuation_count - cur.punct).max(0),
+                    (stats.whitespace_count - cur.ws).max(0),
+                    stats.avg_inter_key_ms,
+                );
+                cur.keys = stats.total_keys;
+                cur.bk = stats.backspace_count;
+                cur.letters = stats.letters_count;
+                cur.digits = stats.digits_count;
+                cur.punct = stats.punctuation_count;
+                cur.ws = stats.whitespace_count;
+                cur.active_sec = stats.active_seconds;
+            }
+            sd
+        };
+
+        let snapshot: Option<HashMap<String, i32>> = {
+            let mut map = self.pending_app_keys.lock().unwrap();
+            if map.is_empty() {
+                None
+            } else {
+                Some(std::mem::take(&mut *map))
+            }
+        };
+        if let Some(apps) = snapshot {
+            let total: i32 = apps.values().sum::<i32>().max(1);
+            for (app, keys) in apps {
+                self.storage.record_app_activity_delta(
+                    &app,
+                    keys,
+                    sec_delta * (keys as f64 / total as f64),
+                    stats.peak_wpm,
+                    stats.avg_wpm,
+                );
+            }
+        }
+    }
+}
+
+struct BgContext {
+    shared: Arc<SharedState>,
+    tray: Option<TrayIcon>,
+    hud: Option<HudWindow>,
+    last_hud_render_active: bool,
+}
+
+static BG_CTX: OnceLock<Mutex<Option<BgContext>>> = OnceLock::new();
+
+fn bg_slot() -> &'static Mutex<Option<BgContext>> {
+    BG_CTX.get_or_init(|| Mutex::new(None))
+}
+
+pub struct BackgroundRuntime {
+    shared: Arc<SharedState>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl BackgroundRuntime {
+    pub fn start(shared: Arc<SharedState>) -> Self {
+        let s = Arc::clone(&shared);
+        let thread = thread::spawn(move || {
+            let tid = unsafe { GetCurrentThreadId() };
+            s.bg_thread_id.store(tid, Ordering::SeqCst);
+
+            let hwnd = create_message_window();
+            s.msg_hwnd.store(hwnd, Ordering::SeqCst);
+
+            let (hud_enabled, hud_left, hud_top, hud_topmost, hud_show_stats, hud_opacity, theme_mode) = {
+                let cfg = s.settings.lock().unwrap();
+                (
+                    cfg.hud_enabled,
+                    cfg.hud_left,
+                    cfg.hud_top,
+                    cfg.hud_topmost,
+                    cfg.hud_show_stats,
+                    cfg.hud_opacity,
+                    cfg.theme_mode,
+                )
+            };
+
+            let tray = TrayIcon::new(hwnd);
+            let mut hud = HudWindow::create(hud_wnd_proc, hud_left, hud_top, hud_topmost, hud_show_stats);
+            let init_stats = s.tracker.lock().unwrap().get_stats();
+            hud.render(&init_stats, Palette::resolve(theme_mode), hud_show_stats, hud_opacity);
+            hud.set_visible(hud_enabled);
+
+            *bg_slot().lock().unwrap() = Some(BgContext {
+                shared: Arc::clone(&s),
+                tray: Some(tray),
+                hud: Some(hud),
+                last_hud_render_active: false,
+            });
+
+            let s_hook = Arc::clone(&s);
+            keyboard_hook::install(move |cat: KeyCategory| {
+                s_hook.tracker.lock().unwrap().record_keystroke(cat);
+                let app = s_hook.fg_app.lock().unwrap().active_app_name();
+                *s_hook.pending_app_keys.lock().unwrap().entry(app).or_insert(0) += 1;
+            });
+
+            unsafe {
+                SetTimer(hwnd, TIMER_UI_TICK, 100, std::ptr::null());
+                SetTimer(hwnd, TIMER_FLUSH_DB, 5000, std::ptr::null());
+                let mut msg = MSG::default();
+                while GetMessageW(&mut msg, 0, 0, 0) > 0 {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                KillTimer(hwnd, TIMER_UI_TICK);
+                KillTimer(hwnd, TIMER_FLUSH_DB);
+            }
+
+            keyboard_hook::uninstall();
+            s.flush_to_db();
+            s.settings.lock().unwrap().save();
+            *bg_slot().lock().unwrap() = None;
+        });
+
+        Self {
+            shared,
+            thread: Some(thread),
+        }
+    }
+
+    pub fn shutdown(mut self) {
+        let tid = self.shared.bg_thread_id.load(Ordering::SeqCst);
+        if tid != 0 {
+            unsafe {
+                PostThreadMessageW(tid, WM_QUIT, 0, 0);
+            }
+        }
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn sync_hud_and_tray(force_render: bool) {
+    let mut guard = bg_slot().lock().unwrap();
+    let Some(ctx) = guard.as_mut() else {
+        return;
+    };
+    let stats = ctx.shared.tracker.lock().unwrap().get_stats();
+    *ctx.shared.latest_stats.lock().unwrap() = stats;
+
+    let (enabled, show_stats, topmost, opacity, theme_mode) = {
+        let cfg = ctx.shared.settings.lock().unwrap();
+        (cfg.hud_enabled, cfg.hud_show_stats, cfg.hud_topmost, cfg.hud_opacity, cfg.theme_mode)
+    };
+
+    if let Some(tray) = ctx.tray.as_mut() {
+        tray.update(
+            stats.live_wpm.round() as i32,
+            stats.peak_wpm.round() as i32,
+            stats.avg_wpm.round() as i32,
+            stats.total_keys,
+            stats.is_typing,
+        );
+    }
+
+    let is_active = stats.is_typing || stats.live_wpm > 0.0;
+    if let Some(hud) = ctx.hud.as_mut() {
+        hud.set_topmost(topmost);
+        hud.set_visible(enabled);
+        if enabled && (force_render || is_active || ctx.last_hud_render_active) {
+            hud.render(&stats, Palette::resolve(theme_mode), show_stats, opacity);
+        }
+    }
+    ctx.last_hud_render_active = is_active;
+}
+
+extern "system" fn msg_wnd_proc(hwnd: HWND, msg: UINT, w_param: WPARAM, l_param: LPARAM) -> LRESULT {
+    match msg {
+        WM_TIMER => {
+            if w_param == TIMER_UI_TICK {
+                sync_hud_and_tray(false);
+            } else if w_param == TIMER_FLUSH_DB {
+                if let Some(ctx) = bg_slot().lock().unwrap().as_ref() {
+                    ctx.shared.flush_to_db();
+                }
+            }
+            0
+        }
+        WM_SYNC_HUD => {
+            sync_hud_and_tray(true);
+            0
+        }
+        WM_TRAY_CALLBACK => {
+            let ev = l_param as usize;
+            if ev == WM_LBUTTONDBLCLK {
+                if let Some(ctx) = bg_slot().lock().unwrap().as_ref() {
+                    ctx.shared.request_show_main();
+                }
+            } else if ev == WM_RBUTTONUP {
+                if let Some(ctx) = bg_slot().lock().unwrap().as_ref() {
+                    if let Some(tray) = ctx.tray.as_ref() {
+                        tray.show_context_menu();
+                    }
+                }
+            }
+            0
+        }
+        WM_COMMAND => {
+            let cmd = w_param & 0xFFFF;
+            let shared_opt = bg_slot().lock().unwrap().as_ref().map(|c| Arc::clone(&c.shared));
+            if let Some(shared) = shared_opt {
+                match cmd {
+                    CMD_OPEN_MAIN => shared.request_show_main(),
+                    CMD_TOGGLE_HUD => {
+                        {
+                            let mut cfg = shared.settings.lock().unwrap();
+                            cfg.hud_enabled = !cfg.hud_enabled;
+                            cfg.save();
+                        }
+                        sync_hud_and_tray(true);
+                    }
+                    CMD_EXIT => shared.request_quit(),
+                    _ => {}
+                }
+            }
+            0
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) },
+    }
+}
+
+extern "system" fn hud_wnd_proc(hwnd: HWND, msg: UINT, w_param: WPARAM, l_param: LPARAM) -> LRESULT {
+    match msg {
+        WM_LBUTTONDOWN => {
+            let toggled = {
+                let guard = bg_slot().lock().unwrap();
+                guard
+                    .as_ref()
+                    .and_then(|c| c.hud.as_ref())
+                    .map(|h| h.handle_left_down(l_param))
+                    .unwrap_or(false)
+            };
+            if toggled {
+                if let Some(shared) = bg_slot().lock().unwrap().as_ref().map(|c| Arc::clone(&c.shared)) {
+                    let mut cfg = shared.settings.lock().unwrap();
+                    cfg.hud_show_stats = !cfg.hud_show_stats;
+                    cfg.save();
+                }
+                sync_hud_and_tray(true);
+            }
+            0
+        }
+        WM_EXITSIZEMOVE => {
+            let pos = {
+                let guard = bg_slot().lock().unwrap();
+                guard.as_ref().and_then(|c| c.hud.as_ref()).and_then(|h| h.get_position())
+            };
+            if let Some((x, y)) = pos {
+                if let Some(shared) = bg_slot().lock().unwrap().as_ref().map(|c| Arc::clone(&c.shared)) {
+                    let mut cfg = shared.settings.lock().unwrap();
+                    cfg.hud_left = Some(x);
+                    cfg.hud_top = Some(y);
+                    cfg.save();
+                }
+            }
+            0
+        }
+        WM_RBUTTONUP_MSG => {
+            if let Some(hud) = bg_slot().lock().unwrap().as_ref().and_then(|c| c.hud.as_ref()) {
+                hud.show_context_menu();
+            }
+            0
+        }
+        WM_COMMAND => {
+            let cmd = w_param & 0xFFFF;
+            let shared_opt = bg_slot().lock().unwrap().as_ref().map(|c| Arc::clone(&c.shared));
+            if let Some(shared) = shared_opt {
+                match cmd {
+                    HUD_CMD_OPEN => shared.request_show_main(),
+                    HUD_CMD_TOGGLE_STATS => {
+                        {
+                            let mut cfg = shared.settings.lock().unwrap();
+                            cfg.hud_show_stats = !cfg.hud_show_stats;
+                            cfg.save();
+                        }
+                        sync_hud_and_tray(true);
+                    }
+                    HUD_CMD_HIDE => {
+                        {
+                            let mut cfg = shared.settings.lock().unwrap();
+                            cfg.hud_enabled = false;
+                            cfg.save();
+                        }
+                        sync_hud_and_tray(true);
+                    }
+                    HUD_CMD_RESET => {
+                        shared.reset_session();
+                        sync_hud_and_tray(true);
+                    }
+                    _ => {}
+                }
+            }
+            0
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) },
+    }
+}
+
+#[repr(C)]
+struct WndClassExW {
+    cb_size: UINT,
+    style: UINT,
+    lpfn_wnd_proc: extern "system" fn(HWND, UINT, WPARAM, LPARAM) -> LRESULT,
+    cb_cls_extra: i32,
+    cb_wnd_extra: i32,
+    h_instance: HINSTANCE,
+    h_icon: HICON,
+    h_cursor: HCURSOR,
+    hbr_background: HBRUSH,
+    lpsz_menu_name: *const u16,
+    lpsz_class_name: *const u16,
+    h_icon_sm: HICON,
+}
+
+fn create_message_window() -> HWND {
+    let class_name = to_wide("MrTypistMsgWindow");
+    unsafe {
+        let hinst = GetModuleHandleW(std::ptr::null());
+        let wc = WndClassExW {
+            cb_size: std::mem::size_of::<WndClassExW>() as UINT,
+            style: 0,
+            lpfn_wnd_proc: msg_wnd_proc,
+            cb_cls_extra: 0,
+            cb_wnd_extra: 0,
+            h_instance: hinst,
+            h_icon: 0,
+            h_cursor: 0,
+            hbr_background: 0,
+            lpsz_menu_name: std::ptr::null(),
+            lpsz_class_name: class_name.as_ptr(),
+            h_icon_sm: 0,
+        };
+        RegisterClassExW(&wc);
+        CreateWindowExW(0, class_name.as_ptr(), class_name.as_ptr(), 0, 0, 0, 0, 0, -3, 0, hinst, std::ptr::null())
+    }
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn RegisterClassExW(lpwcx: *const WndClassExW) -> u16;
+    fn CreateWindowExW(
+        dw_ex_style: DWORD, lp_class_name: *const u16, lp_window_name: *const u16, dw_style: DWORD,
+        x: i32, y: i32, n_width: i32, n_height: i32, hwnd_parent: HWND, h_menu: HMENU,
+        h_instance: HINSTANCE, lp_param: *const c_void,
+    ) -> HWND;
+}

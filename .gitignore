@@ -1,7 +1,10 @@
-bin/
-obj/
+# Rust build outputs
+/target/
+*.exe
+*.pdb
+
+# Temporary / local artifacts
+wpf version/bin/
+wpf version/obj/
 .vs/
 *.user
-*.suo
-*.db
-*.log

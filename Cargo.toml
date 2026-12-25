@@ -1,0 +1,26 @@
+[package]
+name = "mrtypist"
+version = "0.1.0"
+edition = "2021"
+description = "Lightweight Windows typing speed tracker, floating HUD, speed test, and analytics built with Rust & egui"
+
+[dependencies]
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", features = ["serde"] }
+raw-window-handle = "0.6"
+
+[profile.dev]
+debug = "line-tables-only"
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"
