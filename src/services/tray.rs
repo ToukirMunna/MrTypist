@@ -1,3 +1,4 @@
+use crate::domain::TrayMetricMode;
 use crate::services::win32::{
     to_wide, AppendMenuW, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos, PostMessageW,
     SetForegroundWindow, TrackPopupMenu, BOOL, DWORD, HBITMAP, HDC, HFONT, HGDIOBJ, HICON, HWND,
@@ -77,19 +78,19 @@ struct BitmapInfo {
 pub struct TrayIcon {
     hwnd: HWND,
     current_icon: HICON,
-    last_wpm: i32,
-    last_is_typing: bool,
+    last_label: String,
+    last_highlight: bool,
     last_tip: String,
 }
 
 impl TrayIcon {
     pub fn new(hwnd: HWND) -> Self {
-        let icon = render_wpm_icon(0, false);
+        let icon = render_badge_icon("0", false);
         let tray = Self {
             hwnd,
             current_icon: icon,
-            last_wpm: 0,
-            last_is_typing: false,
+            last_label: "0".to_string(),
+            last_highlight: false,
             last_tip: "MrTypist: 0 WPM".to_string(),
         };
         let mut nid = tray.base_nid(NIF_MESSAGE | NIF_ICON | NIF_TIP);
@@ -101,12 +102,37 @@ impl TrayIcon {
         tray
     }
 
-    pub fn update(&mut self, live_wpm: i32, peak_wpm: i32, avg_wpm: i32, total_keys: i32, is_typing: bool) {
+    #[allow(clippy::too_many_arguments)]
+    pub fn update(
+        &mut self,
+        metric_mode: TrayMetricMode,
+        live_wpm: i32,
+        peak_wpm: i32,
+        avg_wpm: i32,
+        today_keys: i32,
+        daily_goal: i32,
+        is_typing: bool,
+    ) {
+        let goal = daily_goal.max(1);
+        let goal_pct = ((today_keys as f64 * 100.0) / goal as f64).round() as i32;
+        let (label, highlight) = match metric_mode {
+            TrayMetricMode::LiveWpm => (live_wpm.clamp(0, 999).to_string(), is_typing),
+            TrayMetricMode::TodayKeys => (format_compact_keys(today_keys), is_typing),
+            TrayMetricMode::DailyGoalPercent => {
+                let txt = if goal_pct >= 999 {
+                    "999".to_string()
+                } else {
+                    format!("{}%", goal_pct.max(0))
+                };
+                (txt, goal_pct >= 100 || is_typing)
+            }
+        };
+
         let mut flags = 0u32;
-        if live_wpm != self.last_wpm || is_typing != self.last_is_typing {
-            self.last_wpm = live_wpm;
-            self.last_is_typing = is_typing;
-            let new_icon = render_wpm_icon(live_wpm, is_typing);
+        if label != self.last_label || highlight != self.last_highlight {
+            self.last_label = label.clone();
+            self.last_highlight = highlight;
+            let new_icon = render_badge_icon(&label, highlight);
             if new_icon != 0 {
                 let old = self.current_icon;
                 self.current_icon = new_icon;
@@ -118,7 +144,7 @@ impl TrayIcon {
         }
 
         let mut tip = format!(
-            "MrTypist: {live_wpm} WPM | Peak {peak_wpm} | Avg {avg_wpm} | {total_keys} keys"
+            "MrTypist: {live_wpm} WPM | Today {today_keys} ({goal_pct}%) | Peak {peak_wpm} | Avg {avg_wpm}"
         );
         if tip.len() > 120 {
             tip.truncate(120);
@@ -210,16 +236,28 @@ fn write_tip(dst: &mut [u16; 128], text: &str) {
     dst[n] = 0;
 }
 
-fn render_wpm_icon(wpm: i32, is_typing: bool) -> HICON {
+fn format_compact_keys(keys: i32) -> String {
+    let k = keys.max(0);
+    if k < 1000 {
+        k.to_string()
+    } else if k < 10_000 {
+        format!("{:.1}k", k as f64 / 1000.0)
+    } else if k < 1_000_000 {
+        format!("{}k", k / 1000)
+    } else {
+        format!("{}m", k / 1_000_000)
+    }
+}
+
+fn render_badge_icon(text: &str, highlight: bool) -> HICON {
     let size = 32i32;
-    let clamped = wpm.clamp(0, 999);
-    let text = clamped.to_string();
     let font_px = match text.len() {
         1 => 30,
         2 => 23,
-        _ => 16,
+        3 => 17,
+        _ => 13,
     };
-    let (r, g, b): (u32, u32, u32) = if is_typing {
+    let (r, g, b): (u32, u32, u32) = if highlight {
         (52, 211, 153)
     } else {
         (229, 231, 235)
@@ -268,7 +306,7 @@ fn render_wpm_icon(wpm: i32, is_typing: bool) -> HICON {
             right: size + 2,
             bottom: size,
         };
-        let wtext = to_wide(&text);
+        let wtext = to_wide(text);
         DrawTextW(dc, wtext.as_ptr(), -1, &mut rect, 0x01 | 0x04 | 0x20 | 0x100);
 
         for px in pixels.iter_mut() {

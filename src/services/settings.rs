@@ -1,4 +1,4 @@
-use crate::domain::AppThemeMode;
+use crate::domain::{AppThemeMode, TrayMetricMode};
 use crate::services::win32::app_data_dir;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -14,8 +14,13 @@ pub struct AppSettings {
     pub hud_opacity: f64,
     pub hud_left: Option<f64>,
     pub hud_top: Option<f64>,
+    pub hud_auto_hide_enabled: bool,
+    pub hud_auto_hide_seconds: i32,
+    pub hud_lock_position: bool,
+    pub tray_metric_mode: TrayMetricMode,
     pub minimize_to_tray: bool,
     pub daily_key_goal: i32,
+    pub excluded_apps: Vec<String>,
 }
 
 impl Default for AppSettings {
@@ -28,10 +33,24 @@ impl Default for AppSettings {
             hud_opacity: 0.92,
             hud_left: None,
             hud_top: None,
+            hud_auto_hide_enabled: false,
+            hud_auto_hide_seconds: 5,
+            hud_lock_position: false,
+            tray_metric_mode: TrayMetricMode::LiveWpm,
             minimize_to_tray: true,
             daily_key_goal: 5000,
+            excluded_apps: Vec::new(),
         }
     }
+}
+
+pub fn normalize_app_name(name: &str) -> String {
+    let trimmed = name.trim().to_ascii_lowercase();
+    trimmed
+        .strip_suffix(".exe")
+        .unwrap_or(&trimmed)
+        .trim()
+        .to_string()
 }
 
 impl AppSettings {
@@ -55,5 +74,25 @@ impl AppSettings {
         if let Ok(json) = serde_json::to_string_pretty(self) {
             let _ = fs::write(&path, json);
         }
+    }
+
+    pub fn excluded_apps_normalized(&self) -> Vec<String> {
+        self.excluded_apps
+            .iter()
+            .map(|s| normalize_app_name(s))
+            .filter(|s| !s.is_empty())
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_app_name_strips_exe_and_case() {
+        assert_eq!(normalize_app_name("  KeePass.EXE "), "keepass");
+        assert_eq!(normalize_app_name("Bitwarden"), "bitwarden");
+        assert_eq!(normalize_app_name(""), "");
     }
 }

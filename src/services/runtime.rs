@@ -1,10 +1,11 @@
 use crate::domain::{KeyCategory, TypingStats, TypingTracker};
 use crate::services::foreground_app::ForegroundAppService;
 use crate::services::hud::{
-    self, HudWindow, HUD_CMD_HIDE, HUD_CMD_OPEN, HUD_CMD_RESET, HUD_CMD_TOGGLE_STATS,
+    self, HudWindow, HUD_CMD_HIDE, HUD_CMD_OPEN, HUD_CMD_RESET, HUD_CMD_TOGGLE_LOCK,
+    HUD_CMD_TOGGLE_STATS,
 };
 use crate::services::keyboard_hook;
-use crate::services::settings::AppSettings;
+use crate::services::settings::{normalize_app_name, AppSettings};
 use crate::services::storage::StorageService;
 use crate::services::theme_service::Palette;
 use crate::services::tray::{
@@ -22,6 +23,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 const WM_CLOSE: UINT = 0x0010;
 const WM_COMMAND: UINT = 0x0111;
@@ -59,11 +61,14 @@ pub struct SharedState {
     pub show_main_requested: AtomicBool,
     pub quit_requested: AtomicBool,
     pub tracking_paused: AtomicBool,
+    pub active_app_excluded: AtomicBool,
+    pub excluded_apps_lower: Mutex<Vec<String>>,
     cursor: Mutex<PersistedCursor>,
 }
 
 impl SharedState {
     pub fn new(settings: AppSettings, storage: StorageService) -> Arc<Self> {
+        let excluded_apps_lower = settings.excluded_apps_normalized();
         Arc::new(Self {
             tracker: Mutex::new(TypingTracker::new()),
             settings: Mutex::new(settings),
@@ -78,8 +83,40 @@ impl SharedState {
             show_main_requested: AtomicBool::new(false),
             quit_requested: AtomicBool::new(false),
             tracking_paused: AtomicBool::new(false),
+            active_app_excluded: AtomicBool::new(false),
+            excluded_apps_lower: Mutex::new(excluded_apps_lower),
             cursor: Mutex::new(PersistedCursor::default()),
         })
+    }
+
+    pub fn sync_excluded_apps(&self) {
+        let normalized = self.settings.lock().unwrap().excluded_apps_normalized();
+        *self.excluded_apps_lower.lock().unwrap() = normalized;
+    }
+
+    pub fn is_app_excluded(&self, app_name: &str) -> bool {
+        let norm = normalize_app_name(app_name);
+        if norm.is_empty() {
+            return false;
+        }
+        let list = self.excluded_apps_lower.lock().unwrap();
+        list.iter().any(|item| item == &norm)
+    }
+
+    pub fn unflushed_key_delta(&self, total_keys: i32) -> i32 {
+        let cur = self.cursor.lock().unwrap();
+        if total_keys < cur.keys {
+            total_keys.max(0)
+        } else {
+            (total_keys - cur.keys).max(0)
+        }
+    }
+
+    pub fn reset_today_stats(&self) {
+        self.storage.clear_today_stats();
+        self.pending_app_keys.lock().unwrap().clear();
+        *self.cursor.lock().unwrap() = PersistedCursor::default();
+        self.reset_session();
     }
 
     pub fn notify_hud_changed(&self) {
@@ -194,6 +231,10 @@ struct BgContext {
     tray: Option<TrayIcon>,
     hud: Option<HudWindow>,
     last_hud_render_active: bool,
+    last_activity_instant: Instant,
+    last_seen_keys: i32,
+    today_db_keys: i32,
+    last_today_refresh: Instant,
 }
 
 static BG_CTX: OnceLock<Mutex<Option<BgContext>>> = OnceLock::new();
@@ -236,11 +277,16 @@ impl BackgroundRuntime {
             hud.render(&init_stats, Palette::resolve(theme_mode), hud_show_stats, hud_opacity);
             hud.set_visible(hud_enabled);
 
+            let init_today_keys = s.storage.get_today_total_keys();
             *bg_slot().lock().unwrap() = Some(BgContext {
                 shared: Arc::clone(&s),
                 tray: Some(tray),
                 hud: Some(hud),
                 last_hud_render_active: false,
+                last_activity_instant: Instant::now(),
+                last_seen_keys: init_stats.total_keys,
+                today_db_keys: init_today_keys,
+                last_today_refresh: Instant::now(),
             });
 
             let s_hook = Arc::clone(&s);
@@ -248,8 +294,13 @@ impl BackgroundRuntime {
                 if s_hook.tracking_paused.load(Ordering::Relaxed) {
                     return;
                 }
-                s_hook.tracker.lock().unwrap().record_keystroke(cat);
                 let app = s_hook.fg_app.lock().unwrap().active_app_name();
+                if s_hook.is_app_excluded(&app) {
+                    s_hook.active_app_excluded.store(true, Ordering::Relaxed);
+                    return;
+                }
+                s_hook.active_app_excluded.store(false, Ordering::Relaxed);
+                s_hook.tracker.lock().unwrap().record_keystroke(cat);
                 *s_hook.pending_app_keys.lock().unwrap().entry(app).or_insert(0) += 1;
             });
 
@@ -298,26 +349,73 @@ fn sync_hud_and_tray(force_render: bool) {
     let stats = ctx.shared.tracker.lock().unwrap().get_stats();
     *ctx.shared.latest_stats.lock().unwrap() = stats;
 
-    let (enabled, show_stats, topmost, opacity, theme_mode) = {
+    // Keep sidebar auto-pause status accurate even when user switches apps without typing.
+    let active_app = ctx.shared.fg_app.lock().unwrap().active_app_name();
+    let excluded = ctx.shared.is_app_excluded(&active_app);
+    ctx.shared.active_app_excluded.store(excluded, Ordering::Relaxed);
+
+    if force_render || ctx.last_today_refresh.elapsed() >= Duration::from_secs(5) {
+        ctx.today_db_keys = ctx.shared.storage.get_today_total_keys();
+        ctx.last_today_refresh = Instant::now();
+    }
+    let today_keys = ctx.today_db_keys + ctx.shared.unflushed_key_delta(stats.total_keys);
+
+    let (
+        enabled,
+        show_stats,
+        topmost,
+        opacity,
+        theme_mode,
+        auto_hide_enabled,
+        auto_hide_seconds,
+        tray_metric_mode,
+        daily_goal,
+    ) = {
         let cfg = ctx.shared.settings.lock().unwrap();
-        (cfg.hud_enabled, cfg.hud_show_stats, cfg.hud_topmost, cfg.hud_opacity, cfg.theme_mode)
+        (
+            cfg.hud_enabled,
+            cfg.hud_show_stats,
+            cfg.hud_topmost,
+            cfg.hud_opacity,
+            cfg.theme_mode,
+            cfg.hud_auto_hide_enabled,
+            cfg.hud_auto_hide_seconds,
+            cfg.tray_metric_mode,
+            cfg.daily_key_goal,
+        )
     };
+
+    let is_active = stats.is_typing || stats.live_wpm > 0.0;
+    if is_active || stats.total_keys != ctx.last_seen_keys {
+        ctx.last_activity_instant = Instant::now();
+        ctx.last_seen_keys = stats.total_keys;
+    }
 
     if let Some(tray) = ctx.tray.as_mut() {
         tray.update(
+            tray_metric_mode,
             stats.live_wpm.round() as i32,
             stats.peak_wpm.round() as i32,
             stats.avg_wpm.round() as i32,
-            stats.total_keys,
+            today_keys,
+            daily_goal,
             stats.is_typing,
         );
     }
 
-    let is_active = stats.is_typing || stats.live_wpm > 0.0;
+    let hud_should_show = if !enabled {
+        false
+    } else if auto_hide_enabled {
+        let idle_limit = Duration::from_secs(auto_hide_seconds.clamp(2, 60) as u64);
+        is_active || ctx.last_activity_instant.elapsed() < idle_limit
+    } else {
+        true
+    };
+
     if let Some(hud) = ctx.hud.as_mut() {
         hud.set_topmost(topmost);
-        hud.set_visible(enabled);
-        if enabled && (force_render || is_active || ctx.last_hud_render_active) {
+        hud.set_visible(hud_should_show);
+        if hud_should_show && (force_render || is_active || ctx.last_hud_render_active) {
             hud.render(&stats, Palette::resolve(theme_mode), show_stats, opacity);
         }
     }
@@ -390,8 +488,13 @@ extern "system" fn hud_wnd_proc(hwnd: HWND, msg: UINT, w_param: WPARAM, l_param:
                 }
                 sync_hud_and_tray(true);
             } else {
-                // MUST NOT hold bg_slot() mutex across modal drag loop!
-                hud::begin_drag(hwnd);
+                let locked = get_shared()
+                    .map(|s| s.settings.lock().unwrap().hud_lock_position)
+                    .unwrap_or(false);
+                if !locked {
+                    // MUST NOT hold bg_slot() mutex across modal drag loop!
+                    hud::begin_drag(hwnd);
+                }
             }
             0
         }
@@ -407,11 +510,14 @@ extern "system" fn hud_wnd_proc(hwnd: HWND, msg: UINT, w_param: WPARAM, l_param:
             0
         }
         WM_RBUTTONUP_MSG => {
-            let show_stats = get_shared()
-                .map(|s| s.settings.lock().unwrap().hud_show_stats)
-                .unwrap_or(true);
+            let (show_stats, lock_position) = get_shared()
+                .map(|s| {
+                    let cfg = s.settings.lock().unwrap();
+                    (cfg.hud_show_stats, cfg.hud_lock_position)
+                })
+                .unwrap_or((true, false));
             // MUST NOT hold bg_slot() mutex across modal TrackPopupMenu loop!
-            hud::show_context_menu(hwnd, show_stats);
+            hud::show_context_menu(hwnd, show_stats, lock_position);
             0
         }
         WM_COMMAND => {
@@ -426,6 +532,11 @@ extern "system" fn hud_wnd_proc(hwnd: HWND, msg: UINT, w_param: WPARAM, l_param:
                             cfg.save();
                         }
                         sync_hud_and_tray(true);
+                    }
+                    HUD_CMD_TOGGLE_LOCK => {
+                        let mut cfg = shared.settings.lock().unwrap();
+                        cfg.hud_lock_position = !cfg.hud_lock_position;
+                        cfg.save();
                     }
                     HUD_CMD_HIDE => {
                         {

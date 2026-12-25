@@ -1,7 +1,7 @@
 use crate::domain::{TestContentType, TestMode, TypingTestEngine};
 use crate::services::StorageService;
 use crate::ui::theme::{accent_card_frame, card_frame, ThemeColors};
-use eframe::egui::{self, Color32, Key, RichText, Stroke, TextFormat};
+use eframe::egui::{self, Color32, Key, Mesh, Pos2, Rect, RichText, Sense, Stroke, TextFormat, Vec2};
 
 pub struct TypingTestView {
     pub engine: TypingTestEngine,
@@ -9,6 +9,7 @@ pub struct TypingTestView {
     pub selected_content: TestContentType,
     pub focused: bool,
     pub saved_current: bool,
+    pub weak_key_note: Option<String>,
 }
 
 impl TypingTestView {
@@ -21,11 +22,39 @@ impl TypingTestView {
             selected_content: TestContentType::Words,
             focused: true,
             saved_current: false,
+            weak_key_note: None,
         }
     }
 
-    pub fn start_new_test(&mut self) {
-        self.engine.start(self.selected_mode, self.selected_content, None);
+    pub fn start_new_test(&mut self, storage: &StorageService) {
+        if self.selected_content == TestContentType::WeakKeys {
+            let top = storage.get_top_weak_keys(6);
+            let chars: Vec<char> = top
+                .iter()
+                .map(|w| w.key)
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            if chars.is_empty() {
+                self.weak_key_note = Some(
+                    "No weak keys recorded yet — using balanced words until you complete a test."
+                        .to_string(),
+                );
+                self.engine
+                    .start(self.selected_mode, TestContentType::WeakKeys, None);
+            } else {
+                let preview = chars
+                    .iter()
+                    .map(|c| format!("'{c}'"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                self.weak_key_note = Some(format!("Targeting weak keys: {preview}"));
+                self.engine.start_weak_keys(self.selected_mode, &chars);
+            }
+        } else {
+            self.weak_key_note = None;
+            self.engine
+                .start(self.selected_mode, self.selected_content, None);
+        }
         self.saved_current = false;
         self.focused = true;
     }
@@ -55,10 +84,18 @@ impl TypingTestView {
             let events = ui.input(|i| i.events.clone());
             for ev in events {
                 match ev {
-                    egui::Event::Key { key: Key::Escape, pressed: true, .. } => {
-                        self.start_new_test();
+                    egui::Event::Key {
+                        key: Key::Escape,
+                        pressed: true,
+                        ..
+                    } => {
+                        self.start_new_test(storage);
                     }
-                    egui::Event::Key { key: Key::Backspace, pressed: true, .. } => {
+                    egui::Event::Key {
+                        key: Key::Backspace,
+                        pressed: true,
+                        ..
+                    } => {
                         self.engine.backspace();
                     }
                     egui::Event::Text(text) => {
@@ -94,7 +131,7 @@ impl TypingTestView {
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button(RichText::new("New Test").size(12.5)).clicked() {
-                        self.start_new_test();
+                        self.start_new_test(storage);
                     }
                 });
             });
@@ -120,7 +157,7 @@ impl TypingTestView {
                         let sel = self.selected_mode == m;
                         if chip_button(ui, c, lbl, sel) {
                             self.selected_mode = m;
-                            self.start_new_test();
+                            self.start_new_test(storage);
                         }
                     }
 
@@ -130,16 +167,22 @@ impl TypingTestView {
                         ("Words", TestContentType::Words),
                         ("Quotes", TestContentType::Quotes),
                         ("Code", TestContentType::Code),
+                        ("Weak Keys", TestContentType::WeakKeys),
                     ];
                     for (lbl, ct) in types {
                         let sel = self.selected_content == ct;
                         if chip_button(ui, c, lbl, sel) {
                             self.selected_content = ct;
-                            self.start_new_test();
+                            self.start_new_test(storage);
                         }
                     }
                 });
             });
+
+            if let Some(note) = &self.weak_key_note {
+                ui.add_space(6.0);
+                ui.label(RichText::new(note).size(11.5).color(c.text_secondary));
+            }
 
             ui.add_space(14.0);
 
@@ -153,7 +196,11 @@ impl TypingTestView {
                     };
                     format!("{:.0}s", rem.ceil())
                 }
-                None => format!("{}/{}", self.engine.typed_chars().len(), self.engine.target_chars().len()),
+                None => format!(
+                    "{}/{}",
+                    self.engine.typed_chars().len(),
+                    self.engine.target_chars().len()
+                ),
             };
 
             ui.columns(4, |cols| {
@@ -193,41 +240,195 @@ impl TypingTestView {
                     ui.add_space(14.0);
                     accent_card_frame(c, 12, 20, 16).show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.label(
-                            RichText::new("TEST COMPLETE")
-                                .size(11.0)
-                                .strong()
-                                .color(c.accent),
-                        );
-                        ui.add_space(8.0);
-                        ui.columns(4, |cols| {
-                            result_stat(&mut cols[0], c, "Net WPM", &format!("{:.0}", res.net_wpm));
-                            result_stat(&mut cols[1], c, "Raw WPM", &format!("{:.0}", res.raw_wpm));
-                            result_stat(&mut cols[2], c, "Accuracy", &format!("{:.1}%", res.accuracy_percent));
-                            result_stat(&mut cols[3], c, "Consistency", &format!("{:.0}%", res.consistency_percent));
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new("TEST COMPLETE")
+                                    .size(11.0)
+                                    .strong()
+                                    .color(c.accent),
+                            );
+                            ui.add_space(8.0);
+                            ui.columns(4, |cols| {
+                                result_stat(&mut cols[0], c, "Net WPM", &format!("{:.0}", res.net_wpm));
+                                result_stat(&mut cols[1], c, "Raw WPM", &format!("{:.0}", res.raw_wpm));
+                                result_stat(
+                                    &mut cols[2],
+                                    c,
+                                    "Accuracy",
+                                    &format!("{:.1}%", res.accuracy_percent),
+                                );
+                                result_stat(
+                                    &mut cols[3],
+                                    c,
+                                    "Consistency",
+                                    &format!("{:.0}%", res.consistency_percent),
+                                );
+                            });
+
+                            if res.per_second_wpm.len() >= 2 {
+                                ui.add_space(14.0);
+                                ui.label(
+                                    RichText::new("WPM OVER TIME (RAW PER SECOND)")
+                                        .size(10.0)
+                                        .strong()
+                                        .color(c.text_muted),
+                                );
+                                ui.add_space(6.0);
+                                render_wpm_curve(ui, c, &res.per_second_wpm);
+                            }
+
+                            ui.add_space(10.0);
+                            let weak = if res.weak_keys.is_empty() {
+                                "Zero missed keys.".to_string()
+                            } else {
+                                res.weak_keys
+                                    .iter()
+                                    .map(|w| {
+                                        let k = if w.key == ' ' {
+                                            "Space".to_string()
+                                        } else {
+                                            w.key.to_string()
+                                        };
+                                        format!("'{k}' {:.0}% err", w.error_rate_percent)
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join("   ")
+                            };
+                            ui.label(
+                                RichText::new(weak)
+                                    .monospace()
+                                    .size(12.0)
+                                    .color(c.text_secondary),
+                            );
                         });
-                        ui.add_space(8.0);
-                        let weak = if res.weak_keys.is_empty() {
-                            "Zero missed keys!".to_string()
-                        } else {
-                            res.weak_keys
-                                .iter()
-                                .map(|w| {
-                                    let k = if w.key == ' ' {
-                                        "Space".to_string()
-                                    } else {
-                                        w.key.to_string()
-                                    };
-                                    format!("'{k}' {:.0}% err", w.error_rate_percent)
-                                })
-                                .collect::<Vec<_>>()
-                                .join("   ")
-                        };
-                        ui.label(RichText::new(weak).monospace().size(12.0).color(c.text_secondary));
                     });
                 }
             }
         });
+    }
+}
+
+fn render_wpm_curve(ui: &mut egui::Ui, c: ThemeColors, series: &[f64]) {
+    let height = 110.0_f32;
+    let width = ui.available_width().max(220.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height + 20.0), Sense::hover());
+
+    let plot = Rect::from_min_max(
+        Pos2::new(rect.left() + 34.0, rect.top() + 8.0),
+        Pos2::new(rect.right() - 10.0, rect.top() + height - 6.0),
+    );
+    let painter = ui.painter();
+
+    painter.rect_filled(plot, egui::CornerRadius::same(6), c.container);
+    painter.rect_stroke(
+        plot,
+        egui::CornerRadius::same(6),
+        Stroke::new(1.0_f32, c.outline),
+        egui::StrokeKind::Inside,
+    );
+
+    let max_val = series
+        .iter()
+        .copied()
+        .fold(20.0_f64, f64::max)
+        .max(20.0)
+        * 1.15;
+    let grid_max = (max_val / 10.0).ceil() * 10.0;
+
+    // Horizontal reference lines (0, 50%, 100%)
+    for frac in [0.0_f32, 0.5_f32, 1.0_f32] {
+        let y = plot.bottom() - frac * plot.height();
+        if frac > 0.0 && frac < 1.0 {
+            painter.line_segment(
+                [Pos2::new(plot.left(), y), Pos2::new(plot.right(), y)],
+                Stroke::new(1.0_f32, c.outline),
+            );
+        }
+        let lbl = format!("{:.0}", grid_max * frac as f64);
+        painter.text(
+            Pos2::new(plot.left() - 6.0, y),
+            egui::Align2::RIGHT_CENTER,
+            lbl,
+            egui::FontId::proportional(10.0),
+            c.text_muted,
+        );
+    }
+
+    let n = series.len();
+    let mut pts: Vec<Pos2> = Vec::with_capacity(n);
+    let mut peak_idx = 0usize;
+    let mut peak_val = -1.0_f64;
+
+    for (i, &val) in series.iter().enumerate() {
+        let t = if n > 1 {
+            i as f32 / (n - 1) as f32
+        } else {
+            0.5
+        };
+        let x = plot.left() + t * plot.width();
+        let fy = (val / grid_max).clamp(0.0, 1.0) as f32;
+        let y = plot.bottom() - fy * plot.height();
+        pts.push(Pos2::new(x, y));
+        if val > peak_val {
+            peak_val = val;
+            peak_idx = i;
+        }
+    }
+
+    // Translucent area fill using triangle strip mesh
+    let fill_color = Color32::from_rgba_unmultiplied(c.accent.r(), c.accent.g(), c.accent.b(), 36);
+    let mut mesh = Mesh::default();
+    for i in 0..pts.len() {
+        let p = pts[i];
+        let base = Pos2::new(p.x, plot.bottom());
+        mesh.colored_vertex(p, fill_color);
+        mesh.colored_vertex(base, Color32::from_rgba_unmultiplied(c.accent.r(), c.accent.g(), c.accent.b(), 6));
+        if i + 1 < pts.len() {
+            let k = (i * 2) as u32;
+            mesh.add_triangle(k, k + 1, k + 2);
+            mesh.add_triangle(k + 2, k + 1, k + 3);
+        }
+    }
+    painter.add(egui::Shape::mesh(mesh));
+
+    // Line stroke
+    painter.add(egui::Shape::line(pts.clone(), Stroke::new(2.0_f32, c.accent)));
+
+    // Peak marker
+    if let Some(&pp) = pts.get(peak_idx) {
+        painter.circle_filled(pp, 3.8, c.accent);
+        painter.circle_stroke(pp, 3.8, Stroke::new(1.5_f32, c.surface));
+    }
+
+    // Time axis labels
+    let mid_sec = (n as f32 / 2.0).ceil() as usize;
+    for (x, text, align) in [
+        (plot.left(), "1s".to_string(), egui::Align2::LEFT_TOP),
+        (plot.center().x, format!("{mid_sec}s"), egui::Align2::CENTER_TOP),
+        (plot.right(), format!("{n}s"), egui::Align2::RIGHT_TOP),
+    ] {
+        painter.text(
+            Pos2::new(x, plot.bottom() + 4.0),
+            align,
+            text,
+            egui::FontId::proportional(10.0),
+            c.text_muted,
+        );
+    }
+
+    // Hover crosshair & tooltip
+    if let Some(pos) = resp.hover_pos() {
+        if plot.contains(pos) && n > 1 {
+            let frac = ((pos.x - plot.left()) / plot.width()).clamp(0.0, 1.0);
+            let idx = (frac * (n - 1) as f32).round() as usize;
+            let p = pts[idx];
+            painter.line_segment(
+                [Pos2::new(p.x, plot.top()), Pos2::new(p.x, plot.bottom())],
+                Stroke::new(1.0_f32, c.text_muted),
+            );
+            painter.circle_filled(p, 4.0, c.text_primary);
+            resp.on_hover_text(format!("Second {} — {:.0} WPM", idx + 1, series[idx]));
+        }
     }
 }
 

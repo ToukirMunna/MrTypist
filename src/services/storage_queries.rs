@@ -3,11 +3,24 @@ use crate::domain::{
 };
 use crate::services::sqlite_ffi::SQLITE_ROW;
 use crate::services::storage::StorageService;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Local, Utc};
 use std::collections::HashMap;
 use std::str::FromStr;
 
 impl StorageService {
+    pub fn get_today_total_keys(&self) -> i32 {
+        let Some(conn) = self.open() else {
+            return 0;
+        };
+        let today = Local::now().format("%Y-%m-%d").to_string();
+        if let Some(stmt) = conn.prepare("SELECT total_keys FROM daily_stats WHERE date = ?1;") {
+            stmt.bind_text(1, &today);
+            if stmt.step() == SQLITE_ROW {
+                return stmt.column_int(0);
+            }
+        }
+        0
+    }
     pub fn get_recent_daily_stats(&self, days: i32) -> Vec<DailyStat> {
         let mut list = Vec::new();
         let Some(conn) = self.open() else {

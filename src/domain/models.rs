@@ -92,6 +92,7 @@ pub enum TestContentType {
     Words,
     Quotes,
     Code,
+    WeakKeys,
 }
 
 impl TestContentType {
@@ -100,6 +101,7 @@ impl TestContentType {
             Self::Words => "Words",
             Self::Quotes => "Quotes",
             Self::Code => "Code",
+            Self::WeakKeys => "WeakKeys",
         }
     }
 }
@@ -117,8 +119,53 @@ impl FromStr for TestContentType {
             "Words" => Ok(Self::Words),
             "Quotes" => Ok(Self::Quotes),
             "Code" => Ok(Self::Code),
+            "WeakKeys" => Ok(Self::WeakKeys),
             _ => Err(()),
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TrayMetricMode {
+    #[default]
+    LiveWpm = 0,
+    TodayKeys = 1,
+    DailyGoalPercent = 2,
+}
+
+impl Serialize for TrayMetricMode {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_i32(*self as i32)
+    }
+}
+
+impl<'de> Deserialize<'de> for TrayMetricMode {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = TrayMetricMode;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("tray metric mode int (0/1/2) or string")
+            }
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(match v {
+                    1 => TrayMetricMode::TodayKeys,
+                    2 => TrayMetricMode::DailyGoalPercent,
+                    _ => TrayMetricMode::LiveWpm,
+                })
+            }
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                self.visit_i64(v as i64)
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(match v {
+                    "TodayKeys" | "today_keys" => TrayMetricMode::TodayKeys,
+                    "DailyGoalPercent" | "daily_goal_percent" => TrayMetricMode::DailyGoalPercent,
+                    _ => TrayMetricMode::LiveWpm,
+                })
+            }
+        }
+        deserializer.deserialize_any(Visitor)
     }
 }
 

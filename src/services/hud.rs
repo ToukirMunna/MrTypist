@@ -13,6 +13,7 @@ pub const HUD_CMD_OPEN: usize = 2001;
 pub const HUD_CMD_TOGGLE_STATS: usize = 2002;
 pub const HUD_CMD_HIDE: usize = 2003;
 pub const HUD_CMD_RESET: usize = 2004;
+pub const HUD_CMD_TOGGLE_LOCK: usize = 2005;
 
 const WS_POPUP: DWORD = 0x8000_0000;
 const WS_EX_LAYERED: DWORD = 0x0008_0000;
@@ -322,7 +323,7 @@ pub fn get_window_position(hwnd: HWND) -> Option<(f64, f64)> {
 }
 
 /// Displays the HUD right-click context menu without holding any application mutex.
-pub fn show_context_menu(hwnd: HWND, show_stats: bool) {
+pub fn show_context_menu(hwnd: HWND, show_stats: bool, lock_position: bool) {
     unsafe {
         let menu = CreatePopupMenu();
         if menu == 0 {
@@ -330,6 +331,7 @@ pub fn show_context_menu(hwnd: HWND, show_stats: bool) {
         }
         let open = to_wide("Open MrTypist");
         let stats = to_wide("Show Stats");
+        let lock = to_wide("Lock Position");
         let hide = to_wide("Hide HUD");
         let reset = to_wide("Reset Session");
         AppendMenuW(menu, MF_STRING, HUD_CMD_OPEN, open.as_ptr());
@@ -338,6 +340,12 @@ pub fn show_context_menu(hwnd: HWND, show_stats: bool) {
             MF_STRING | if show_stats { MF_CHECKED } else { 0 },
             HUD_CMD_TOGGLE_STATS,
             stats.as_ptr(),
+        );
+        AppendMenuW(
+            menu,
+            MF_STRING | if lock_position { MF_CHECKED } else { 0 },
+            HUD_CMD_TOGGLE_LOCK,
+            lock.as_ptr(),
         );
         AppendMenuW(menu, MF_STRING, HUD_CMD_HIDE, hide.as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());

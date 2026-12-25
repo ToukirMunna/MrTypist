@@ -4,7 +4,7 @@ use crate::ui::analytics::AnalyticsView;
 use crate::ui::dashboard::{self, DashboardSnapshot};
 use crate::ui::hud_settings;
 use crate::ui::icons::{paint_nav_icon, NavIcon};
-use crate::ui::settings_view;
+use crate::ui::settings_view::SettingsView;
 use crate::ui::theme::{apply_palette, container_frame, ThemeColors};
 use crate::ui::typing_test::TypingTestView;
 use eframe::egui::{self, CornerRadius, Margin, RichText, Sense, Stroke, Vec2, ViewportCommand};
@@ -27,6 +27,7 @@ pub struct MrTypistApp {
     section: NavSection,
     test_view: TypingTestView,
     analytics_view: AnalyticsView,
+    settings_view: SettingsView,
     dash_snap: DashboardSnapshot,
     last_summary_refresh: Instant,
     hwnd_captured: bool,
@@ -43,6 +44,7 @@ impl MrTypistApp {
             section: NavSection::Dashboard,
             test_view: TypingTestView::new(),
             analytics_view,
+            settings_view: SettingsView::default(),
             dash_snap,
             last_summary_refresh: Instant::now(),
             hwnd_captured: false,
@@ -96,6 +98,7 @@ impl eframe::App for MrTypistApp {
         self.test_view.tick(&self.shared.storage);
         let stats = *self.shared.latest_stats.lock().unwrap();
         let is_paused = self.shared.tracking_paused.load(Ordering::Relaxed);
+        let is_excluded = self.shared.active_app_excluded.load(Ordering::Relaxed);
 
         if self.section == NavSection::Dashboard
             && self.last_summary_refresh.elapsed() >= Duration::from_secs(2)
@@ -161,9 +164,15 @@ impl eframe::App for MrTypistApp {
                             ui.add_space(6.0);
                             ui.horizontal(|ui| {
                                 let (rect, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
-                                let status_col = if is_paused { c.idle } else { c.accent };
+                                let status_col = if is_paused || is_excluded {
+                                    c.idle
+                                } else {
+                                    c.accent
+                                };
                                 let status_txt = if is_paused {
                                     "Background Tracker: Paused"
+                                } else if is_excluded {
+                                    "Background Tracker: Auto-paused"
                                 } else {
                                     "Background Tracker: Active"
                                 };
@@ -221,7 +230,11 @@ impl eframe::App for MrTypistApp {
                     hud_settings::render(ui, c, &self.shared);
                 }
                 NavSection::Settings => {
-                    settings_view::render(ui, c, &self.shared);
+                    let actions = self.settings_view.render(ui, c, &self.shared);
+                    if actions.data_changed {
+                        self.dash_snap = DashboardSnapshot::load(&self.shared.storage);
+                        self.analytics_view.load(&self.shared.storage);
+                    }
                 }
             });
 

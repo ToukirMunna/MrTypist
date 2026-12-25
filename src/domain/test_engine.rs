@@ -89,6 +89,11 @@ impl TypingTestEngine {
         self.last_result = None;
     }
 
+    pub fn start_weak_keys(&mut self, mode: TestMode, weak_chars: &[char]) {
+        let text = WordBank::generate_weak_keys(weak_chars, mode.target_word_count());
+        self.start(mode, TestContentType::WeakKeys, Some(&text));
+    }
+
     pub fn type_char(&mut self, ch: char) {
         if self.is_finished || self.typed_chars.len() >= self.target_chars.len() {
             return;

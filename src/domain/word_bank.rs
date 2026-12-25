@@ -17,6 +17,34 @@ const COMMON_WORDS: &[&str] = &[
     "clear", "quick", "focus", "flow", "speed", "clean", "track", "learn", "craft", "sharp",
 ];
 
+const DRILL_WORDS: &[&str] = &[
+    "above", "across", "active", "adjust", "always", "around", "author", "balance", "beyond", "branch",
+    "bridge", "bright", "bronze", "budget", "butter", "carbon", "castle", "change", "charge", "circle",
+    "clever", "column", "common", "complex", "config", "copper", "create", "cursor", "custom", "decode",
+    "depend", "design", "detail", "device", "divide", "double", "drawer", "driven", "editor", "effect",
+    "engine", "enough", "escape", "exact", "except", "excite", "expand", "expect", "expert", "export",
+    "fabric", "factor", "filter", "finger", "flight", "follow", "format", "freeze", "future", "galaxy",
+    "gather", "gentle", "global", "golden", "growth", "harbor", "hazard", "height", "impact", "inject",
+    "inside", "invert", "jacket", "jigsaw", "jitter", "jockey", "joyful", "jungle", "kernel", "keypad",
+    "knight", "launch", "layers", "legacy", "length", "liquid", "locker", "luxury", "magnet", "margin",
+    "market", "matrix", "member", "memory", "method", "metric", "middle", "minute", "mirror", "modern",
+    "module", "moment", "motion", "moving", "native", "nature", "nearby", "needle", "nested", "normal",
+    "notice", "number", "object", "office", "offset", "opaque", "option", "orange", "origin", "output",
+    "oxygen", "packet", "panels", "parent", "parsed", "path", "pattern", "pencil", "perfect", "period",
+    "permit", "phrase", "pixels", "planet", "plasma", "player", "pocket", "polish", "portal", "powder",
+    "prefix", "pretty", "prism", "profit", "prompt", "proper", "puzzle", "python", "quartz", "quench",
+    "quiver", "quota", "quoted", "random", "reader", "record", "reduce", "refine", "reflex", "render",
+    "repeat", "report", "rescue", "result", "return", "rhythm", "ribbon", "rocket", "rotate", "router",
+    "safety", "sample", "schema", "screen", "scroll", "search", "second", "secure", "select", "sensor",
+    "series", "server", "shadow", "shield", "signal", "silver", "simple", "single", "sketch", "smooth",
+    "socket", "source", "sphere", "spiral", "splash", "spring", "square", "stable", "static", "steady",
+    "stream", "strict", "string", "stroke", "studio", "submit", "suffix", "switch", "symbol", "syntax",
+    "system", "tablet", "target", "thread", "ticket", "toggle", "topics", "toward", "travel", "typing",
+    "unique", "unlock", "update", "upload", "useful", "valley", "values", "vector", "velvet", "verify",
+    "vertex", "visual", "volume", "voyage", "wallet", "warmth", "window", "winter", "wisdom", "wizard",
+    "wonder", "worker", "worthy", "wrench", "writer", "yellow", "zephyr", "zigzag", "zipper", "zodiac",
+];
+
 const QUOTES: &[&str] = &[
     "Simplicity is about subtracting the obvious and adding the meaningful.",
     "Programs must be written for people to read, and only incidentally for machines to execute.",
@@ -66,7 +94,7 @@ impl WordBank {
         match content_type {
             TestContentType::Quotes => Self::join_until_words(QUOTES, word_count, &mut rng),
             TestContentType::Code => Self::join_until_words(CODE_SNIPPETS, word_count, &mut rng),
-            TestContentType::Words => {
+            TestContentType::Words | TestContentType::WeakKeys => {
                 let mut words = Vec::with_capacity(word_count);
                 for _ in 0..word_count {
                     words.push(COMMON_WORDS[rng.next_usize(COMMON_WORDS.len())]);
@@ -74,6 +102,43 @@ impl WordBank {
                 words.join(" ")
             }
         }
+    }
+
+    pub fn generate_weak_keys(weak_chars: &[char], word_count: usize) -> String {
+        let targets: Vec<char> = weak_chars
+            .iter()
+            .copied()
+            .filter(|c| !c.is_whitespace())
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        if targets.is_empty() {
+            return Self::generate(TestContentType::Words, word_count);
+        }
+
+        let mut weighted: Vec<&str> = Vec::new();
+        for &w in COMMON_WORDS.iter().chain(DRILL_WORDS.iter()) {
+            let hits = w
+                .chars()
+                .filter(|ch| targets.contains(&ch.to_ascii_lowercase()))
+                .count();
+            if hits > 0 {
+                // Repeat words with more target-character hits so practice stays focused.
+                for _ in 0..hits.min(3) {
+                    weighted.push(w);
+                }
+            }
+        }
+
+        if weighted.len() < 4 {
+            return Self::generate(TestContentType::Words, word_count);
+        }
+
+        let mut rng = XorShift64::from_clock();
+        let mut words = Vec::with_capacity(word_count);
+        for _ in 0..word_count {
+            words.push(weighted[rng.next_usize(weighted.len())]);
+        }
+        words.join(" ")
     }
 
     fn join_until_words(pool: &[&str], target_words: usize, rng: &mut XorShift64) -> String {
@@ -85,5 +150,24 @@ impl WordBank {
             parts.push(pick);
         }
         parts.join(" ")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn weak_key_generator_targets_requested_letters() {
+        let text = WordBank::generate_weak_keys(&['z', 'q'], 25);
+        let words: Vec<&str> = text.split_whitespace().collect();
+        assert_eq!(words.len(), 25);
+        assert!(words.iter().all(|w| w.contains('z') || w.contains('q')));
+    }
+
+    #[test]
+    fn weak_key_generator_falls_back_when_empty() {
+        let text = WordBank::generate_weak_keys(&[], 10);
+        assert_eq!(text.split_whitespace().count(), 10);
     }
 }
