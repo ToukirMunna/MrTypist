@@ -137,26 +137,18 @@ impl AnalyticsView {
 
             ui.add_space(16.0);
 
-            let gap = 8.0;
-            let cw = ((ui.available_width() - gap * 3.0) / 4.0).max(100.0);
-            ui.horizontal(|ui| {
-                kpi(ui, c, cw, "STREAK", &self.streak_text, c.accent);
-                ui.add_space(gap);
-                kpi(ui, c, cw, "WEEK VS LAST", &self.week_delta_text, c.text_primary);
-                ui.add_space(gap);
-                kpi(ui, c, cw, "AVG CADENCE", &self.long_term_cadence, c.text_primary);
-                ui.add_space(gap);
-                kpi(ui, c, cw, "FASTEST HOUR", &self.peak_hour_label, c.text_primary);
+            ui.columns(4, |cols| {
+                kpi(&mut cols[0], c, "STREAK", &self.streak_text, c.accent);
+                kpi(&mut cols[1], c, "WEEK VS LAST", &self.week_delta_text, c.text_primary);
+                kpi(&mut cols[2], c, "AVG CADENCE", &self.long_term_cadence, c.text_primary);
+                kpi(&mut cols[3], c, "FASTEST HOUR", &self.peak_hour_label, c.text_primary);
             });
             ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                kpi(ui, c, cw, "14D KEYS", &self.all_time_keys, c.text_primary);
-                ui.add_space(gap);
-                kpi(ui, c, cw, "ACTIVE TIME", &self.all_time_hours, c.text_primary);
-                ui.add_space(gap);
-                kpi(ui, c, cw, "BEST PEAK", &self.all_time_peak, c.accent);
-                ui.add_space(gap);
-                kpi(ui, c, cw, "BACKSPACE RATE", &self.avg_bk_rate, c.text_primary);
+            ui.columns(4, |cols| {
+                kpi(&mut cols[0], c, "14D KEYS", &self.all_time_keys, c.text_primary);
+                kpi(&mut cols[1], c, "ACTIVE TIME", &self.all_time_hours, c.text_primary);
+                kpi(&mut cols[2], c, "BEST PEAK", &self.all_time_peak, c.accent);
+                kpi(&mut cols[3], c, "BACKSPACE RATE", &self.avg_bk_rate, c.text_primary);
             });
 
             ui.add_space(12.0);
@@ -171,65 +163,66 @@ impl AnalyticsView {
             ui.add_space(12.0);
 
             // Speed by app & weak keys
-            let half = ((ui.available_width() - 12.0) / 2.0).max(160.0);
-            ui.horizontal(|ui| {
-                card_frame(c, 12, 16, 14).show(ui, |ui| {
-                    ui.set_width(half - 34.0);
-                    ui.label(RichText::new("SPEED BY APP (ZERO-KEYLOGGING)").size(10.5).strong().color(c.text_muted));
-                    ui.add_space(6.0);
-                    if self.apps.is_empty() {
-                        ui.label(RichText::new("No app activity yet.").size(12.0).color(c.text_muted));
-                    } else {
-                        for app in &self.apps {
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(&app.app_name).size(12.0).color(c.text_primary));
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    ui.label(
-                                        RichText::new(format!("{}k", format_int_commas(app.total_keys as i64)))
-                                            .size(11.5)
-                                            .color(c.text_muted),
-                                    );
-                                    ui.add_space(8.0);
-                                    ui.label(
-                                        RichText::new(format!("{:.0} avg", app.avg_wpm))
-                                            .size(12.0)
-                                            .strong()
-                                            .color(c.accent),
-                                    );
+            ui.columns(2, |cols| {
+                card_frame(c, 12, 16, 14).show(&mut cols[0], |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new("SPEED BY APP (ZERO-KEYLOGGING)").size(10.5).strong().color(c.text_muted));
+                        ui.add_space(6.0);
+                        if self.apps.is_empty() {
+                            ui.label(RichText::new("No app activity yet.").size(12.0).color(c.text_muted));
+                        } else {
+                            for app in &self.apps {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(&app.app_name).size(12.0).color(c.text_primary));
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        ui.label(
+                                            RichText::new(format!("{} keys", format_int_commas(app.total_keys as i64)))
+                                                .size(11.5)
+                                                .color(c.text_muted),
+                                        );
+                                        ui.add_space(8.0);
+                                        ui.label(
+                                            RichText::new(format!("{:.0} avg", app.avg_wpm))
+                                                .size(12.0)
+                                                .strong()
+                                                .color(c.accent),
+                                        );
+                                    });
                                 });
-                            });
-                            ui.separator();
+                                ui.separator();
+                            }
                         }
-                    }
+                    });
                 });
 
-                ui.add_space(12.0);
-
-                card_frame(c, 12, 16, 14).show(ui, |ui| {
-                    ui.set_width(half - 34.0);
-                    ui.label(RichText::new("WEAK KEYS (FROM TYPING TESTS)").size(10.5).strong().color(c.text_muted));
-                    ui.add_space(6.0);
-                    if self.weak_keys.is_empty() {
-                        ui.label(RichText::new("No weak keys recorded yet.").size(12.0).color(c.text_muted));
-                    } else {
-                        for wk in &self.weak_keys {
-                            ui.horizontal(|ui| {
-                                let k = if wk.key == ' ' { "Space".to_string() } else { wk.key.to_string() };
-                                ui.label(RichText::new(k).monospace().size(13.0).strong().color(c.text_primary));
-                                ui.add_space(10.0);
-                                ui.label(RichText::new(format!("{} misses", wk.errors)).size(12.0).color(c.text_secondary));
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    ui.label(
-                                        RichText::new(format!("{:.0}% err", wk.error_rate_percent))
-                                            .size(12.0)
-                                            .strong()
-                                            .color(c.error),
-                                    );
+                card_frame(c, 12, 16, 14).show(&mut cols[1], |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new("WEAK KEYS (FROM TYPING TESTS)").size(10.5).strong().color(c.text_muted));
+                        ui.add_space(6.0);
+                        if self.weak_keys.is_empty() {
+                            ui.label(RichText::new("No weak keys recorded yet.").size(12.0).color(c.text_muted));
+                        } else {
+                            for wk in &self.weak_keys {
+                                ui.horizontal(|ui| {
+                                    let k = if wk.key == ' ' { "Space".to_string() } else { wk.key.to_string() };
+                                    ui.label(RichText::new(k).monospace().size(13.0).strong().color(c.text_primary));
+                                    ui.add_space(10.0);
+                                    ui.label(RichText::new(format!("{} misses", wk.errors)).size(12.0).color(c.text_secondary));
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        ui.label(
+                                            RichText::new(format!("{:.0}% err", wk.error_rate_percent))
+                                                .size(12.0)
+                                                .strong()
+                                                .color(c.error),
+                                        );
+                                    });
                                 });
-                            });
-                            ui.separator();
+                                ui.separator();
+                            }
                         }
-                    }
+                    });
                 });
             });
 
@@ -311,12 +304,14 @@ impl AnalyticsView {
     }
 }
 
-fn kpi(ui: &mut egui::Ui, c: ThemeColors, width: f32, label: &str, value: &str, val_color: Color32) {
+fn kpi(ui: &mut egui::Ui, c: ThemeColors, label: &str, value: &str, val_color: Color32) {
     card_frame(c, 10, 14, 12).show(ui, |ui| {
-        ui.set_width((width - 30.0).max(70.0));
-        ui.label(RichText::new(label).size(10.0).strong().color(c.text_muted));
-        ui.add_space(3.0);
-        ui.label(RichText::new(value).size(17.0).strong().color(val_color));
+        ui.set_width(ui.available_width());
+        ui.vertical(|ui| {
+            ui.label(RichText::new(label).size(10.0).strong().color(c.text_muted));
+            ui.add_space(3.0);
+            ui.label(RichText::new(value).size(17.0).strong().color(val_color));
+        });
     });
 }
 

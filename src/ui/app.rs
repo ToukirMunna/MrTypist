@@ -184,20 +184,11 @@ impl eframe::App for MrTypistApp {
             .frame(egui::Frame::NONE.fill(c.bg).inner_margin(Margin::symmetric(28, 22)))
             .show(ctx, |ui| match self.section {
                 NavSection::Dashboard => {
-                    let history: Vec<f32> = self
-                        .shared
-                        .wpm_history
-                        .lock()
-                        .unwrap()
-                        .iter()
-                        .copied()
-                        .collect();
                     let daily_goal = self.shared.settings.lock().unwrap().daily_key_goal;
                     let actions = dashboard::render(
                         ui,
                         c,
                         &stats,
-                        &history,
                         &self.dash_snap,
                         is_paused,
                         daily_goal,

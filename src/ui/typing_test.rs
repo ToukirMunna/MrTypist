@@ -156,16 +156,11 @@ impl TypingTestView {
                 None => format!("{}/{}", self.engine.typed_chars().len(), self.engine.target_chars().len()),
             };
 
-            let gap = 8.0;
-            let cw = ((ui.available_width() - gap * 3.0) / 4.0).max(90.0);
-            ui.horizontal(|ui| {
-                kpi(ui, c, cw, "NET WPM", &format!("{:.0}", net.round()), c.accent);
-                ui.add_space(gap);
-                kpi(ui, c, cw, "RAW WPM", &format!("{:.0}", raw.round()), c.text_primary);
-                ui.add_space(gap);
-                kpi(ui, c, cw, "ACCURACY", &format!("{acc:.0}%"), c.text_primary);
-                ui.add_space(gap);
-                kpi(ui, c, cw, "REMAINING", &timer, c.text_primary);
+            ui.columns(4, |cols| {
+                kpi(&mut cols[0], c, "NET WPM", &format!("{:.0}", net.round()), c.accent);
+                kpi(&mut cols[1], c, "RAW WPM", &format!("{:.0}", raw.round()), c.text_primary);
+                kpi(&mut cols[2], c, "ACCURACY", &format!("{acc:.0}%"), c.text_primary);
+                kpi(&mut cols[3], c, "REMAINING", &timer, c.text_primary);
             });
 
             ui.add_space(14.0);
@@ -205,12 +200,11 @@ impl TypingTestView {
                                 .color(c.accent),
                         );
                         ui.add_space(8.0);
-                        let rw = ((ui.available_width() - 24.0) / 4.0).max(80.0);
-                        ui.horizontal(|ui| {
-                            result_stat(ui, c, rw, "Net WPM", &format!("{:.0}", res.net_wpm));
-                            result_stat(ui, c, rw, "Raw WPM", &format!("{:.0}", res.raw_wpm));
-                            result_stat(ui, c, rw, "Accuracy", &format!("{:.1}%", res.accuracy_percent));
-                            result_stat(ui, c, rw, "Consistency", &format!("{:.0}%", res.consistency_percent));
+                        ui.columns(4, |cols| {
+                            result_stat(&mut cols[0], c, "Net WPM", &format!("{:.0}", res.net_wpm));
+                            result_stat(&mut cols[1], c, "Raw WPM", &format!("{:.0}", res.raw_wpm));
+                            result_stat(&mut cols[2], c, "Accuracy", &format!("{:.1}%", res.accuracy_percent));
+                            result_stat(&mut cols[3], c, "Consistency", &format!("{:.0}%", res.consistency_percent));
                         });
                         ui.add_space(8.0);
                         let weak = if res.weak_keys.is_empty() {
@@ -301,17 +295,18 @@ fn chip_button(ui: &mut egui::Ui, c: ThemeColors, label: &str, selected: bool) -
     ui.add(btn).clicked()
 }
 
-fn kpi(ui: &mut egui::Ui, c: ThemeColors, width: f32, label: &str, value: &str, val_color: Color32) {
+fn kpi(ui: &mut egui::Ui, c: ThemeColors, label: &str, value: &str, val_color: Color32) {
     card_frame(c, 10, 14, 10).show(ui, |ui| {
-        ui.set_width((width - 30.0).max(60.0));
-        ui.label(RichText::new(label).size(10.0).strong().color(c.text_muted));
-        ui.label(RichText::new(value).size(26.0).strong().color(val_color));
+        ui.set_width(ui.available_width());
+        ui.vertical(|ui| {
+            ui.label(RichText::new(label).size(10.0).strong().color(c.text_muted));
+            ui.label(RichText::new(value).size(26.0).strong().color(val_color));
+        });
     });
 }
 
-fn result_stat(ui: &mut egui::Ui, c: ThemeColors, width: f32, label: &str, value: &str) {
+fn result_stat(ui: &mut egui::Ui, c: ThemeColors, label: &str, value: &str) {
     ui.vertical(|ui| {
-        ui.set_width(width);
         ui.label(RichText::new(label).size(11.0).color(c.text_muted));
         ui.label(RichText::new(value).size(24.0).strong().color(c.text_primary));
     });

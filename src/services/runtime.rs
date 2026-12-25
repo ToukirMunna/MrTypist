@@ -17,7 +17,7 @@ use crate::services::win32::{
     TranslateMessage, DWORD, HBRUSH, HCURSOR, HICON, HINSTANCE, HMENU, HWND, LPARAM, LRESULT, MSG,
     UINT, WPARAM,
 };
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -59,7 +59,6 @@ pub struct SharedState {
     pub show_main_requested: AtomicBool,
     pub quit_requested: AtomicBool,
     pub tracking_paused: AtomicBool,
-    pub wpm_history: Mutex<VecDeque<f32>>,
     cursor: Mutex<PersistedCursor>,
 }
 
@@ -79,7 +78,6 @@ impl SharedState {
             show_main_requested: AtomicBool::new(false),
             quit_requested: AtomicBool::new(false),
             tracking_paused: AtomicBool::new(false),
-            wpm_history: Mutex::new(VecDeque::with_capacity(120)),
             cursor: Mutex::new(PersistedCursor::default()),
         })
     }
@@ -132,7 +130,6 @@ impl SharedState {
             tr.get_stats()
         };
         *self.latest_stats.lock().unwrap() = stats;
-        self.wpm_history.lock().unwrap().clear();
         self.notify_hud_changed();
     }
 
@@ -197,7 +194,6 @@ struct BgContext {
     tray: Option<TrayIcon>,
     hud: Option<HudWindow>,
     last_hud_render_active: bool,
-    tick_count: u32,
 }
 
 static BG_CTX: OnceLock<Mutex<Option<BgContext>>> = OnceLock::new();
@@ -245,7 +241,6 @@ impl BackgroundRuntime {
                 tray: Some(tray),
                 hud: Some(hud),
                 last_hud_render_active: false,
-                tick_count: 0,
             });
 
             let s_hook = Arc::clone(&s);
@@ -302,18 +297,6 @@ fn sync_hud_and_tray(force_render: bool) {
     };
     let stats = ctx.shared.tracker.lock().unwrap().get_stats();
     *ctx.shared.latest_stats.lock().unwrap() = stats;
-
-    ctx.tick_count = ctx.tick_count.wrapping_add(1);
-    if !force_render
-        && ctx.tick_count % 5 == 0
-        && !ctx.shared.tracking_paused.load(Ordering::Relaxed)
-    {
-        let mut hist = ctx.shared.wpm_history.lock().unwrap();
-        if hist.len() >= 120 {
-            hist.pop_front();
-        }
-        hist.push_back(stats.live_wpm as f32);
-    }
 
     let (enabled, show_stats, topmost, opacity, theme_mode) = {
         let cfg = ctx.shared.settings.lock().unwrap();
