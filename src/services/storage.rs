@@ -73,6 +73,13 @@ impl StorageService {
                  key_char TEXT PRIMARY KEY,
                  attempts INTEGER NOT NULL DEFAULT 0,
                  errors INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE IF NOT EXISTS daily_app_stats (
+                 date TEXT NOT NULL,
+                 app_name TEXT NOT NULL,
+                 total_keys INTEGER NOT NULL DEFAULT 0,
+                 active_seconds REAL NOT NULL DEFAULT 0,
+                 PRIMARY KEY (date, app_name)
              );",
         );
 
@@ -82,6 +89,7 @@ impl StorageService {
         Self::ensure_column(&conn, "daily_stats", "whitespace_keys", "INTEGER NOT NULL DEFAULT 0");
         Self::ensure_column(&conn, "daily_stats", "cadence_sum_ms", "REAL NOT NULL DEFAULT 0");
         Self::ensure_column(&conn, "daily_stats", "cadence_samples", "INTEGER NOT NULL DEFAULT 0");
+        Self::ensure_column(&conn, "daily_stats", "shortcut_keys", "INTEGER NOT NULL DEFAULT 0");
     }
 
     fn ensure_column(conn: &Connection, table: &str, column: &str, definition: &str) {
@@ -112,8 +120,9 @@ impl StorageService {
         punct_delta: i32,
         whitespace_delta: i32,
         avg_cadence_ms: f64,
+        shortcut_delta: i32,
     ) {
-        if total_keys_delta <= 0 && active_seconds_delta <= 0.0 {
+        if total_keys_delta <= 0 && active_seconds_delta <= 0.0 && shortcut_delta <= 0 {
             return;
         }
         let Some(conn) = self.open() else {
@@ -125,8 +134,8 @@ impl StorageService {
 
         if let Some(stmt) = conn.prepare(
             "INSERT INTO daily_stats (date, total_keys, backspace_keys, active_seconds, peak_wpm, avg_wpm_sum, avg_wpm_samples,
-                                      letters_keys, digits_keys, punct_keys, whitespace_keys, cadence_sum_ms, cadence_samples)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                                      letters_keys, digits_keys, punct_keys, whitespace_keys, cadence_sum_ms, cadence_samples, shortcut_keys)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
              ON CONFLICT(date) DO UPDATE SET
                  total_keys = total_keys + ?2,
                  backspace_keys = backspace_keys + ?3,
@@ -139,7 +148,8 @@ impl StorageService {
                  punct_keys = punct_keys + ?10,
                  whitespace_keys = whitespace_keys + ?11,
                  cadence_sum_ms = cadence_sum_ms + ?12,
-                 cadence_samples = cadence_samples + ?13;",
+                 cadence_samples = cadence_samples + ?13,
+                 shortcut_keys = shortcut_keys + ?14;",
         ) {
             stmt.bind_text(1, &today);
             stmt.bind_int(2, total_keys_delta);
@@ -154,6 +164,7 @@ impl StorageService {
             stmt.bind_int(11, whitespace_delta);
             stmt.bind_double(12, if avg_cadence_ms > 0.0 { avg_cadence_ms } else { 0.0 });
             stmt.bind_int(13, i32::from(avg_cadence_ms > 0.0));
+            stmt.bind_int(14, shortcut_delta);
             stmt.step();
         }
 
@@ -203,6 +214,21 @@ impl StorageService {
             stmt.bind_double(4, peak_wpm);
             stmt.bind_double(5, if avg_wpm > 0.0 { avg_wpm } else { 0.0 });
             stmt.bind_int(6, i32::from(avg_wpm > 0.0));
+            stmt.step();
+        };
+
+        let today = Local::now().format("%Y-%m-%d").to_string();
+        if let Some(stmt) = conn.prepare(
+            "INSERT INTO daily_app_stats (date, app_name, total_keys, active_seconds)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(date, app_name) DO UPDATE SET
+                 total_keys = total_keys + ?3,
+                 active_seconds = active_seconds + ?4;",
+        ) {
+            stmt.bind_text(1, &today);
+            stmt.bind_text(2, app_name);
+            stmt.bind_int(3, keys_delta);
+            stmt.bind_double(4, active_seconds_delta);
             stmt.step();
         };
     }

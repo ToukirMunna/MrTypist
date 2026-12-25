@@ -13,6 +13,8 @@ pub const WM_RBUTTONUP: usize = 0x0205;
 pub const CMD_OPEN_MAIN: usize = 1001;
 pub const CMD_TOGGLE_HUD: usize = 1002;
 pub const CMD_EXIT: usize = 1003;
+pub const CMD_TOGGLE_PAUSE: usize = 1004;
+pub const CMD_TOGGLE_CLICK_THROUGH: usize = 1005;
 
 const NIM_ADD: DWORD = 0;
 const NIM_MODIFY: DWORD = 1;
@@ -20,7 +22,10 @@ const NIM_DELETE: DWORD = 2;
 const NIF_MESSAGE: UINT = 0x01;
 const NIF_ICON: UINT = 0x02;
 const NIF_TIP: UINT = 0x04;
+const NIF_INFO: UINT = 0x10;
+const NIIF_INFO: DWORD = 0x01;
 const MF_STRING: UINT = 0x0000;
+const MF_CHECKED: UINT = 0x0008;
 const MF_SEPARATOR: UINT = 0x0800;
 const TPM_RIGHTBUTTON: UINT = 0x0002;
 const TPM_BOTTOMALIGN: UINT = 0x0020;
@@ -164,6 +169,16 @@ impl TrayIcon {
         }
     }
 
+    pub fn show_notification(&self, title: &str, body: &str) {
+        let mut nid = self.base_nid(NIF_INFO);
+        nid.dw_info_flags = NIIF_INFO;
+        write_wide(&mut nid.sz_info_title, title);
+        write_wide(&mut nid.sz_info, body);
+        unsafe {
+            Shell_NotifyIconW(NIM_MODIFY, &nid);
+        }
+    }
+
     fn base_nid(&self, flags: UINT) -> NotifyIconDataW {
         NotifyIconDataW {
             cb_size: std::mem::size_of::<NotifyIconDataW>() as DWORD,
@@ -198,17 +213,26 @@ impl Drop for TrayIcon {
 }
 
 /// Displays the tray context menu without holding any application mutex.
-pub fn show_context_menu(hwnd: HWND) {
+pub fn show_context_menu(hwnd: HWND, is_paused: bool, click_through: bool) {
     unsafe {
         let menu = CreatePopupMenu();
         if menu == 0 {
             return;
         }
         let open = to_wide("Open MrTypist");
+        let pause = to_wide(if is_paused { "Resume Tracking" } else { "Pause Tracking" });
         let hud = to_wide("Toggle Floating HUD");
+        let ct = to_wide("Click-Through HUD");
         let exit = to_wide("Exit");
         AppendMenuW(menu, MF_STRING, CMD_OPEN_MAIN, open.as_ptr());
+        AppendMenuW(menu, MF_STRING, CMD_TOGGLE_PAUSE, pause.as_ptr());
         AppendMenuW(menu, MF_STRING, CMD_TOGGLE_HUD, hud.as_ptr());
+        AppendMenuW(
+            menu,
+            MF_STRING | if click_through { MF_CHECKED } else { 0 },
+            CMD_TOGGLE_CLICK_THROUGH,
+            ct.as_ptr(),
+        );
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
         AppendMenuW(menu, MF_STRING, CMD_EXIT, exit.as_ptr());
 
@@ -230,6 +254,10 @@ pub fn show_context_menu(hwnd: HWND) {
 }
 
 fn write_tip(dst: &mut [u16; 128], text: &str) {
+    write_wide(dst, text);
+}
+
+fn write_wide(dst: &mut [u16], text: &str) {
     let w = to_wide(text);
     let n = w.len().min(dst.len() - 1);
     dst[..n].copy_from_slice(&w[..n]);

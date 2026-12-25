@@ -1,6 +1,6 @@
 use crate::domain::AppThemeMode;
 use crate::services::settings::normalize_app_name;
-use crate::services::storage_export::open_folder;
+use crate::services::storage_export::{open_folder, pick_json_file};
 use crate::services::{startup_service, SharedState};
 use crate::ui::theme::{card_frame, ThemeColors};
 use eframe::egui::{self, CornerRadius, RichText, Stroke};
@@ -212,6 +212,17 @@ impl SettingsView {
                                     ));
                                 }
                                 Err(e) => self.status_message = Some((false, e)),
+                            }
+                        }
+                        if ui.button(RichText::new("Import JSON").size(12.5)).clicked() {
+                            if let Some(path) = pick_json_file() {
+                                match shared.storage.import_json(&path) {
+                                    Ok(summary) => {
+                                        self.status_message = Some((true, summary));
+                                        actions.data_changed = true;
+                                    }
+                                    Err(e) => self.status_message = Some((false, e)),
+                                }
                             }
                         }
                         if ui.button(RichText::new("Open Data Folder").size(12.5)).clicked() {

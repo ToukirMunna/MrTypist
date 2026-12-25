@@ -9,8 +9,8 @@ use crate::services::settings::{normalize_app_name, AppSettings};
 use crate::services::storage::StorageService;
 use crate::services::theme_service::Palette;
 use crate::services::tray::{
-    self, TrayIcon, CMD_EXIT, CMD_OPEN_MAIN, CMD_TOGGLE_HUD, WM_LBUTTONDBLCLK, WM_RBUTTONUP,
-    WM_TRAY_CALLBACK,
+    self, TrayIcon, CMD_EXIT, CMD_OPEN_MAIN, CMD_TOGGLE_CLICK_THROUGH, CMD_TOGGLE_HUD,
+    CMD_TOGGLE_PAUSE, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_TRAY_CALLBACK,
 };
 use crate::services::win32::{
     restore_and_show_window, to_wide, DefWindowProcW, DispatchMessageW, GetCurrentThreadId,
@@ -32,9 +32,15 @@ const WM_QUIT: UINT = 0x0012;
 const WM_LBUTTONDOWN: UINT = 0x0201;
 const WM_RBUTTONUP_MSG: UINT = 0x0205;
 const WM_EXITSIZEMOVE: UINT = 0x0232;
+const WM_HOTKEY: UINT = 0x0312;
 const WM_SYNC_HUD: UINT = 0x8002;
 const TIMER_UI_TICK: usize = 1;
 const TIMER_FLUSH_DB: usize = 2;
+const HOTKEY_PAUSE_ID: i32 = 1;
+const MOD_ALT: UINT = 0x0001;
+const MOD_CONTROL: UINT = 0x0002;
+const MOD_NOREPEAT: UINT = 0x4000;
+const VK_P: UINT = 0x50;
 
 #[derive(Default)]
 struct PersistedCursor {
@@ -44,6 +50,7 @@ struct PersistedCursor {
     digits: i32,
     punct: i32,
     ws: i32,
+    shortcuts: i32,
     active_sec: f64,
 }
 
@@ -191,6 +198,7 @@ impl SharedState {
                     (stats.punctuation_count - cur.punct).max(0),
                     (stats.whitespace_count - cur.ws).max(0),
                     stats.avg_inter_key_ms,
+                    (stats.shortcut_count - cur.shortcuts).max(0),
                 );
                 cur.keys = stats.total_keys;
                 cur.bk = stats.backspace_count;
@@ -198,6 +206,7 @@ impl SharedState {
                 cur.digits = stats.digits_count;
                 cur.punct = stats.punctuation_count;
                 cur.ws = stats.whitespace_count;
+                cur.shortcuts = stats.shortcut_count;
                 cur.active_sec = stats.active_seconds;
             }
             sd
@@ -235,6 +244,9 @@ struct BgContext {
     last_seen_keys: i32,
     today_db_keys: i32,
     last_today_refresh: Instant,
+    hotkey_registered: bool,
+    break_active_baseline_sec: f64,
+    last_break_notify_instant: Instant,
 }
 
 static BG_CTX: OnceLock<Mutex<Option<BgContext>>> = OnceLock::new();
@@ -258,24 +270,50 @@ impl BackgroundRuntime {
             let hwnd = create_message_window();
             s.msg_hwnd.store(hwnd, Ordering::SeqCst);
 
-            let (hud_enabled, hud_left, hud_top, hud_topmost, hud_show_stats, hud_opacity, theme_mode) = {
+            let (
+                hud_enabled,
+                hud_left,
+                hud_top,
+                hud_topmost,
+                hud_click_through,
+                hud_show_stats,
+                hud_opacity,
+                theme_mode,
+                hotkey_enabled,
+                idle_timeout_secs,
+            ) = {
                 let cfg = s.settings.lock().unwrap();
                 (
                     cfg.hud_enabled,
                     cfg.hud_left,
                     cfg.hud_top,
                     cfg.hud_topmost,
+                    cfg.hud_click_through,
                     cfg.hud_show_stats,
                     cfg.hud_opacity,
                     cfg.theme_mode,
+                    cfg.global_pause_hotkey_enabled,
+                    cfg.idle_timeout_seconds,
                 )
             };
 
+            s.tracker
+                .lock()
+                .unwrap()
+                .set_idle_threshold_seconds(idle_timeout_secs as f64);
+
             let tray = TrayIcon::new(hwnd);
             let mut hud = HudWindow::create(hud_wnd_proc, hud_left, hud_top, hud_topmost, hud_show_stats);
+            hud.set_click_through(hud_click_through);
             let init_stats = s.tracker.lock().unwrap().get_stats();
             hud.render(&init_stats, Palette::resolve(theme_mode), hud_show_stats, hud_opacity);
             hud.set_visible(hud_enabled);
+
+            let hotkey_registered = if hotkey_enabled {
+                unsafe { RegisterHotKey(hwnd, HOTKEY_PAUSE_ID, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_P) != 0 }
+            } else {
+                false
+            };
 
             let init_today_keys = s.storage.get_today_total_keys();
             *bg_slot().lock().unwrap() = Some(BgContext {
@@ -287,10 +325,13 @@ impl BackgroundRuntime {
                 last_seen_keys: init_stats.total_keys,
                 today_db_keys: init_today_keys,
                 last_today_refresh: Instant::now(),
+                hotkey_registered,
+                break_active_baseline_sec: init_stats.active_seconds,
+                last_break_notify_instant: Instant::now(),
             });
 
             let s_hook = Arc::clone(&s);
-            keyboard_hook::install(move |cat: KeyCategory| {
+            keyboard_hook::install(move |cat: Option<KeyCategory>, is_shortcut: bool| {
                 if s_hook.tracking_paused.load(Ordering::Relaxed) {
                     return;
                 }
@@ -300,8 +341,12 @@ impl BackgroundRuntime {
                     return;
                 }
                 s_hook.active_app_excluded.store(false, Ordering::Relaxed);
-                s_hook.tracker.lock().unwrap().record_keystroke(cat);
-                *s_hook.pending_app_keys.lock().unwrap().entry(app).or_insert(0) += 1;
+                if is_shortcut {
+                    s_hook.tracker.lock().unwrap().record_shortcut();
+                } else if let Some(c) = cat {
+                    s_hook.tracker.lock().unwrap().record_keystroke(c);
+                    *s_hook.pending_app_keys.lock().unwrap().entry(app).or_insert(0) += 1;
+                }
             });
 
             unsafe {
@@ -312,6 +357,7 @@ impl BackgroundRuntime {
                     TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
+                UnregisterHotKey(hwnd, HOTKEY_PAUSE_ID);
                 KillTimer(hwnd, TIMER_UI_TICK);
                 KillTimer(hwnd, TIMER_FLUSH_DB);
             }
@@ -364,31 +410,84 @@ fn sync_hud_and_tray(force_render: bool) {
         enabled,
         show_stats,
         topmost,
+        click_through,
         opacity,
         theme_mode,
         auto_hide_enabled,
         auto_hide_seconds,
         tray_metric_mode,
         daily_goal,
+        hotkey_enabled,
+        break_enabled,
+        break_minutes,
+        idle_timeout_secs,
     ) = {
         let cfg = ctx.shared.settings.lock().unwrap();
         (
             cfg.hud_enabled,
             cfg.hud_show_stats,
             cfg.hud_topmost,
+            cfg.hud_click_through,
             cfg.hud_opacity,
             cfg.theme_mode,
             cfg.hud_auto_hide_enabled,
             cfg.hud_auto_hide_seconds,
             cfg.tray_metric_mode,
             cfg.daily_key_goal,
+            cfg.global_pause_hotkey_enabled,
+            cfg.break_reminder_enabled,
+            cfg.break_reminder_minutes,
+            cfg.idle_timeout_seconds,
         )
     };
 
+    if force_render {
+        ctx.shared
+            .tracker
+            .lock()
+            .unwrap()
+            .set_idle_threshold_seconds(idle_timeout_secs as f64);
+
+        let msg_hwnd = ctx.shared.msg_hwnd.load(Ordering::Relaxed);
+        if msg_hwnd != 0 && hotkey_enabled != ctx.hotkey_registered {
+            if hotkey_enabled {
+                ctx.hotkey_registered = unsafe {
+                    RegisterHotKey(msg_hwnd, HOTKEY_PAUSE_ID, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_P) != 0
+                };
+            } else {
+                unsafe { UnregisterHotKey(msg_hwnd, HOTKEY_PAUSE_ID) };
+                ctx.hotkey_registered = false;
+            }
+        }
+    }
+
     let is_active = stats.is_typing || stats.live_wpm > 0.0;
     if is_active || stats.total_keys != ctx.last_seen_keys {
+        // Reset break baseline after a real >=3 minute idle pause.
+        if ctx.last_activity_instant.elapsed() >= Duration::from_secs(180) {
+            ctx.break_active_baseline_sec = stats.active_seconds;
+        }
         ctx.last_activity_instant = Instant::now();
         ctx.last_seen_keys = stats.total_keys;
+    }
+
+    if break_enabled {
+        if stats.active_seconds < ctx.break_active_baseline_sec {
+            ctx.break_active_baseline_sec = stats.active_seconds;
+        }
+        let target_sec = break_minutes.clamp(10, 180) as f64 * 60.0;
+        if stats.active_seconds - ctx.break_active_baseline_sec >= target_sec
+            && ctx.last_break_notify_instant.elapsed() >= Duration::from_secs(60)
+        {
+            if let Some(tray) = ctx.tray.as_ref() {
+                tray.show_notification(
+                    "MrTypist Break Reminder",
+                    &format!("You have been actively typing for {break_minutes} minutes. Consider a short rest."),
+                );
+            }
+            ctx.break_active_baseline_sec = stats.active_seconds;
+            ctx.last_break_notify_instant = Instant::now();
+        }
     }
 
     if let Some(tray) = ctx.tray.as_mut() {
@@ -414,6 +513,7 @@ fn sync_hud_and_tray(force_render: bool) {
 
     if let Some(hud) = ctx.hud.as_mut() {
         hud.set_topmost(topmost);
+        hud.set_click_through(click_through);
         hud.set_visible(hud_should_show);
         if hud_should_show && (force_render || is_active || ctx.last_hud_render_active) {
             hud.render(&stats, Palette::resolve(theme_mode), show_stats, opacity);
@@ -442,6 +542,18 @@ extern "system" fn msg_wnd_proc(hwnd: HWND, msg: UINT, w_param: WPARAM, l_param:
             sync_hud_and_tray(true);
             0
         }
+        WM_HOTKEY => {
+            if w_param == HOTKEY_PAUSE_ID as usize {
+                if let Some(shared) = get_shared() {
+                    let cur = shared.tracking_paused.load(Ordering::Relaxed);
+                    shared.tracking_paused.store(!cur, Ordering::Relaxed);
+                    if let Some(ctx) = shared.egui_ctx.lock().unwrap().as_ref() {
+                        ctx.request_repaint();
+                    }
+                }
+            }
+            0
+        }
         WM_TRAY_CALLBACK => {
             let ev = l_param as usize;
             if ev == WM_LBUTTONDBLCLK {
@@ -449,8 +561,15 @@ extern "system" fn msg_wnd_proc(hwnd: HWND, msg: UINT, w_param: WPARAM, l_param:
                     shared.request_show_main();
                 }
             } else if ev == WM_RBUTTONUP {
+                let (is_paused, click_through) = get_shared()
+                    .map(|s| {
+                        let p = s.tracking_paused.load(Ordering::Relaxed);
+                        let ct = s.settings.lock().unwrap().hud_click_through;
+                        (p, ct)
+                    })
+                    .unwrap_or((false, false));
                 // MUST NOT hold bg_slot() mutex across modal TrackPopupMenu loop!
-                tray::show_context_menu(hwnd);
+                tray::show_context_menu(hwnd, is_paused, click_through);
             }
             0
         }
@@ -459,10 +578,22 @@ extern "system" fn msg_wnd_proc(hwnd: HWND, msg: UINT, w_param: WPARAM, l_param:
             if let Some(shared) = get_shared() {
                 match cmd {
                     CMD_OPEN_MAIN => shared.request_show_main(),
+                    CMD_TOGGLE_PAUSE => {
+                        let cur = shared.tracking_paused.load(Ordering::Relaxed);
+                        shared.tracking_paused.store(!cur, Ordering::Relaxed);
+                    }
                     CMD_TOGGLE_HUD => {
                         {
                             let mut cfg = shared.settings.lock().unwrap();
                             cfg.hud_enabled = !cfg.hud_enabled;
+                            cfg.save();
+                        }
+                        sync_hud_and_tray(true);
+                    }
+                    CMD_TOGGLE_CLICK_THROUGH => {
+                        {
+                            let mut cfg = shared.settings.lock().unwrap();
+                            cfg.hud_click_through = !cfg.hud_click_through;
                             cfg.save();
                         }
                         sync_hud_and_tray(true);
@@ -606,4 +737,6 @@ extern "system" {
         x: i32, y: i32, n_width: i32, n_height: i32, hwnd_parent: HWND, h_menu: HMENU,
         h_instance: HINSTANCE, lp_param: *const c_void,
     ) -> HWND;
+    fn RegisterHotKey(hwnd: HWND, id: i32, fs_modifiers: UINT, vk: UINT) -> i32;
+    fn UnregisterHotKey(hwnd: HWND, id: i32) -> i32;
 }

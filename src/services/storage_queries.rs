@@ -1,9 +1,10 @@
 use crate::domain::{
-    AppUsageStat, DailyStat, HourlyStat, TestContentType, TestMode, TestResult, WeakKeyStat,
+    AppUsageStat, DailyStat, HourlyStat, PersonalRecords, TestContentType, TestMode, TestResult,
+    WeakKeyStat,
 };
 use crate::services::sqlite_ffi::SQLITE_ROW;
 use crate::services::storage::StorageService;
-use chrono::{DateTime, Local, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, Local, Utc};
 use std::collections::HashMap;
 use std::str::FromStr;
 
@@ -30,7 +31,8 @@ impl StorageService {
             "SELECT date, total_keys, backspace_keys, active_seconds, peak_wpm,
                     CASE WHEN avg_wpm_samples > 0 THEN avg_wpm_sum / avg_wpm_samples ELSE 0 END,
                     letters_keys, digits_keys, punct_keys, whitespace_keys,
-                    CASE WHEN cadence_samples > 0 THEN cadence_sum_ms / cadence_samples ELSE 0 END
+                    CASE WHEN cadence_samples > 0 THEN cadence_sum_ms / cadence_samples ELSE 0 END,
+                    shortcut_keys
              FROM daily_stats
              ORDER BY date DESC
              LIMIT ?1;",
@@ -49,6 +51,7 @@ impl StorageService {
                     punct_keys: stmt.column_int(8),
                     whitespace_keys: stmt.column_int(9),
                     avg_cadence_ms: stmt.column_double(10),
+                    shortcut_keys: stmt.column_int(11),
                 });
             }
         }
@@ -143,6 +146,92 @@ impl StorageService {
             }
         }
         list
+    }
+
+    pub fn get_app_stats_for_days(&self, days: i32, limit: i32) -> Vec<AppUsageStat> {
+        let mut list = Vec::new();
+        let Some(conn) = self.open() else {
+            return list;
+        };
+        let cutoff = (Local::now().date_naive() - ChronoDuration::days((days - 1).max(0) as i64))
+            .format("%Y-%m-%d")
+            .to_string();
+        if let Some(stmt) = conn.prepare(
+            "SELECT app_name, SUM(total_keys), SUM(active_seconds)
+             FROM daily_app_stats
+             WHERE date >= ?1
+             GROUP BY app_name
+             ORDER BY SUM(total_keys) DESC
+             LIMIT ?2;",
+        ) {
+            stmt.bind_text(1, &cutoff);
+            stmt.bind_int(2, limit);
+            while stmt.step() == SQLITE_ROW {
+                let keys = stmt.column_int(1);
+                let secs = stmt.column_double(2);
+                let avg_wpm = if secs >= 1.0 && keys >= 5 {
+                    (keys as f64 / 5.0) / (secs / 60.0)
+                } else {
+                    0.0
+                };
+                list.push(AppUsageStat {
+                    app_name: stmt.column_text(0),
+                    total_keys: keys,
+                    active_seconds: secs,
+                    peak_wpm: 0.0,
+                    avg_wpm,
+                });
+            }
+        }
+        list
+    }
+
+    pub fn get_best_test_wpm(&self, mode: TestMode, content_type: TestContentType) -> Option<f64> {
+        let conn = self.open()?;
+        let stmt = conn.prepare(
+            "SELECT MAX(net_wpm) FROM test_results WHERE mode = ?1 AND content_type = ?2;",
+        )?;
+        stmt.bind_text(1, mode.as_str());
+        stmt.bind_text(2, content_type.as_str());
+        if stmt.step() == SQLITE_ROW {
+            let v = stmt.column_double(0);
+            if v > 0.0 {
+                return Some(v);
+            }
+        }
+        None
+    }
+
+    pub fn get_personal_records(&self, best_streak_days: i32) -> PersonalRecords {
+        let mut pr = PersonalRecords {
+            longest_streak_days: best_streak_days,
+            ..Default::default()
+        };
+        let Some(conn) = self.open() else {
+            return pr;
+        };
+        if let Some(stmt) = conn.prepare(
+            "SELECT net_wpm, mode, content_type FROM test_results ORDER BY net_wpm DESC LIMIT 1;",
+        ) {
+            if stmt.step() == SQLITE_ROW {
+                pr.best_test_wpm = stmt.column_double(0);
+                pr.best_test_label = format!("{} · {}", stmt.column_text(1), stmt.column_text(2));
+            }
+        };
+        if let Some(stmt) = conn.prepare(
+            "SELECT date, total_keys FROM daily_stats ORDER BY total_keys DESC LIMIT 1;",
+        ) {
+            if stmt.step() == SQLITE_ROW {
+                pr.best_day_date = stmt.column_text(0);
+                pr.best_day_keys = stmt.column_int(1);
+            }
+        };
+        if let Some(stmt) = conn.prepare("SELECT MAX(peak_wpm) FROM daily_stats;") {
+            if stmt.step() == SQLITE_ROW {
+                pr.overall_peak_wpm = stmt.column_double(0);
+            }
+        };
+        pr
     }
 
     pub fn get_recent_tests(&self, limit: i32) -> Vec<TestResult> {

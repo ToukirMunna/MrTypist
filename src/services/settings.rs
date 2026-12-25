@@ -1,4 +1,4 @@
-use crate::domain::{AppThemeMode, TrayMetricMode};
+use crate::domain::{AppThemeMode, CaretStyle, TrayMetricMode};
 use crate::services::win32::app_data_dir;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -17,10 +17,16 @@ pub struct AppSettings {
     pub hud_auto_hide_enabled: bool,
     pub hud_auto_hide_seconds: i32,
     pub hud_lock_position: bool,
+    pub hud_click_through: bool,
     pub tray_metric_mode: TrayMetricMode,
     pub minimize_to_tray: bool,
     pub daily_key_goal: i32,
     pub excluded_apps: Vec<String>,
+    pub global_pause_hotkey_enabled: bool,
+    pub break_reminder_enabled: bool,
+    pub break_reminder_minutes: i32,
+    pub idle_timeout_seconds: i32,
+    pub test_caret_style: CaretStyle,
 }
 
 impl Default for AppSettings {
@@ -36,10 +42,16 @@ impl Default for AppSettings {
             hud_auto_hide_enabled: false,
             hud_auto_hide_seconds: 5,
             hud_lock_position: false,
+            hud_click_through: false,
             tray_metric_mode: TrayMetricMode::LiveWpm,
             minimize_to_tray: true,
             daily_key_goal: 5000,
             excluded_apps: Vec::new(),
+            global_pause_hotkey_enabled: true,
+            break_reminder_enabled: false,
+            break_reminder_minutes: 45,
+            idle_timeout_seconds: 3,
+            test_caret_style: CaretStyle::Underline,
         }
     }
 }

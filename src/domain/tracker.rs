@@ -28,6 +28,8 @@ pub struct TypingTracker {
     completed_burst_key_sum: i32,
     longest_burst_keys: i32,
     pause_count: i32,
+    shortcut_count: i32,
+    idle_threshold_seconds: f64,
 }
 
 impl Default for TypingTracker {
@@ -63,7 +65,17 @@ impl TypingTracker {
             completed_burst_key_sum: 0,
             longest_burst_keys: 0,
             pause_count: 0,
+            shortcut_count: 0,
+            idle_threshold_seconds: IDLE_THRESHOLD_SECONDS,
         }
+    }
+
+    pub fn set_idle_threshold_seconds(&mut self, seconds: f64) {
+        self.idle_threshold_seconds = seconds.clamp(1.0, 60.0);
+    }
+
+    pub fn record_shortcut(&mut self) {
+        self.shortcut_count += 1;
     }
 
     pub fn record_keystroke(&mut self, category: KeyCategory) {
@@ -87,7 +99,7 @@ impl TypingTracker {
 
         if let Some(last) = self.last_key_timestamp {
             let delta = now - last;
-            if delta > 0.0 && delta <= IDLE_THRESHOLD_SECONDS {
+            if delta > 0.0 && delta <= self.idle_threshold_seconds {
                 self.active_seconds += delta;
                 self.inter_key_sum_seconds += delta;
                 self.inter_key_samples += 1;
@@ -191,6 +203,7 @@ impl TypingTracker {
             avg_burst_keys,
             longest_burst_keys: self.longest_burst_keys,
             pause_count: self.pause_count,
+            shortcut_count: self.shortcut_count,
         }
     }
 
@@ -213,6 +226,7 @@ impl TypingTracker {
         self.completed_burst_key_sum = 0;
         self.longest_burst_keys = 0;
         self.pause_count = 0;
+        self.shortcut_count = 0;
     }
 }
 

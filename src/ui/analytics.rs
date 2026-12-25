@@ -1,9 +1,29 @@
-use crate::domain::{calculate_streaks, AppUsageStat, DailyStat, HourlyStat, TestResult, WeakKeyStat};
+use crate::domain::{
+    calculate_streaks, AppUsageStat, DailyStat, HourlyStat, PersonalRecords, TestMode, TestResult,
+    WeakKeyStat,
+};
 use crate::services::StorageService;
 use crate::ui::theme::{card_frame, format_int_commas, ThemeColors};
 use chrono::{Datelike, Duration as ChronoDuration, Local, NaiveDate};
-use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, RichText, Sense, Stroke, Vec2};
+use eframe::egui::{self, Color32, CornerRadius, Mesh, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use std::collections::HashMap;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum AppRange {
+    Today,
+    Days7,
+    All,
+}
+
+impl AppRange {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Today => "Today",
+            Self::Days7 => "7D",
+            Self::All => "All",
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum AnalyticsRange {
@@ -35,14 +55,19 @@ impl AnalyticsRange {
 
 pub struct AnalyticsView {
     range: AnalyticsRange,
+    app_range: AppRange,
+    test_mode_filter: Option<TestMode>,
     all_daily: Vec<DailyStat>,
     daily_filtered: Vec<DailyStat>,
     heatmap_map: HashMap<NaiveDate, DailyStat>,
     heatmap_max_keys: i32,
     hourly: Vec<HourlyStat>,
-    apps: Vec<AppUsageStat>,
+    apps_all: Vec<AppUsageStat>,
+    apps_7d: Vec<AppUsageStat>,
+    apps_today: Vec<AppUsageStat>,
     weak_keys: Vec<WeakKeyStat>,
     tests: Vec<TestResult>,
+    records: PersonalRecords,
     range_keys: String,
     range_hours: String,
     range_peak: String,
@@ -58,14 +83,19 @@ impl AnalyticsView {
     pub fn new(storage: &StorageService) -> Self {
         let mut v = Self {
             range: AnalyticsRange::Days30,
+            app_range: AppRange::All,
+            test_mode_filter: None,
             all_daily: Vec::new(),
             daily_filtered: Vec::new(),
             heatmap_map: HashMap::new(),
             heatmap_max_keys: 1,
             hourly: Vec::new(),
-            apps: Vec::new(),
+            apps_all: Vec::new(),
+            apps_7d: Vec::new(),
+            apps_today: Vec::new(),
             weak_keys: Vec::new(),
             tests: Vec::new(),
+            records: PersonalRecords::default(),
             range_keys: "0".into(),
             range_hours: "0.0 hrs".into(),
             range_peak: "0 WPM".into(),
@@ -120,9 +150,12 @@ impl AnalyticsView {
             _ => "--".into(),
         };
 
-        self.apps = storage.get_app_stats(8);
+        self.apps_all = storage.get_app_stats(8);
+        self.apps_7d = storage.get_app_stats_for_days(7, 8);
+        self.apps_today = storage.get_app_stats_for_days(1, 8);
         self.weak_keys = storage.get_top_weak_keys(8);
-        self.tests = storage.get_recent_tests(15);
+        self.tests = storage.get_recent_tests(40);
+        self.records = storage.get_personal_records(streaks.best_streak_days);
 
         self.recompute_range();
     }
@@ -180,8 +213,26 @@ impl AnalyticsView {
         );
     }
 
-    pub fn render(&mut self, ui: &mut egui::Ui, c: ThemeColors, storage: &StorageService) {
+    pub fn render(
+        &mut self,
+        ui: &mut egui::Ui,
+        c: ThemeColors,
+        storage: &StorageService,
+        daily_goal: i32,
+    ) {
         let range_lbl = self.range.label();
+        let goal = daily_goal.max(500);
+        let goal_days_hit = self
+            .daily_filtered
+            .iter()
+            .filter(|d| d.total_keys >= goal)
+            .count();
+        let goal_days_total = self.daily_filtered.len();
+        let goal_hit_text = if goal_days_total > 0 {
+            format!("{goal_days_hit} / {goal_days_total}d")
+        } else {
+            "--".into()
+        };
 
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.add_space(4.0);
@@ -241,6 +292,74 @@ impl AnalyticsView {
                 kpi(&mut cols[1], c, "ACTIVE TIME", &self.range_hours, c.text_primary);
                 kpi(&mut cols[2], c, "BEST PEAK", &self.range_peak, c.accent);
                 kpi(&mut cols[3], c, "BACKSPACE RATE", &self.avg_bk_rate, c.text_primary);
+            });
+
+            ui.add_space(12.0);
+
+            // Personal Records (PRs) & Daily Goal Hit-Rate
+            card_frame(c, 12, 18, 14).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new("PERSONAL RECORDS & GOAL HIT-RATE")
+                            .size(10.5)
+                            .strong()
+                            .color(c.text_muted),
+                    );
+                    ui.add_space(8.0);
+                    ui.columns(4, |cols| {
+                        let best_test = if self.records.best_test_wpm > 0.0 {
+                            format!("{:.0} WPM", self.records.best_test_wpm)
+                        } else {
+                            "--".into()
+                        };
+                        pr_cell(
+                            &mut cols[0],
+                            c,
+                            "FASTEST TEST",
+                            &best_test,
+                            if self.records.best_test_label.is_empty() {
+                                "No tests yet"
+                            } else {
+                                &self.records.best_test_label
+                            },
+                            c.accent,
+                        );
+                        let best_day = if self.records.best_day_keys > 0 {
+                            format_int_commas(self.records.best_day_keys as i64)
+                        } else {
+                            "--".into()
+                        };
+                        pr_cell(
+                            &mut cols[1],
+                            c,
+                            "HIGHEST DAY KEYS",
+                            &best_day,
+                            if self.records.best_day_date.is_empty() {
+                                "No data yet"
+                            } else {
+                                &self.records.best_day_date
+                            },
+                            c.text_primary,
+                        );
+                        pr_cell(
+                            &mut cols[2],
+                            c,
+                            "ALL-TIME PEAK",
+                            &format!("{:.0} WPM", self.records.overall_peak_wpm),
+                            &format!("Best streak {}d", self.records.longest_streak_days),
+                            c.accent,
+                        );
+                        pr_cell(
+                            &mut cols[3],
+                            c,
+                            &format!("GOAL HIT ({range_lbl})"),
+                            &goal_hit_text,
+                            &format!("Target {} keys/day", format_int_commas(goal as i64)),
+                            c.text_primary,
+                        );
+                    });
+                });
             });
 
             ui.add_space(12.0);
@@ -314,26 +433,54 @@ impl AnalyticsView {
                 card_frame(c, 12, 16, 14).show(&mut cols[0], |ui| {
                     ui.set_width(ui.available_width());
                     ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new("SPEED BY APP (ZERO-KEYLOGGING)")
-                                .size(10.5)
-                                .strong()
-                                .color(c.text_muted),
-                        );
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("SPEED BY APP")
+                                    .size(10.5)
+                                    .strong()
+                                    .color(c.text_muted),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                for ar in [AppRange::All, AppRange::Days7, AppRange::Today] {
+                                    let sel = self.app_range == ar;
+                                    let btn = egui::Button::new(
+                                        RichText::new(ar.label())
+                                            .size(10.5)
+                                            .color(if sel { c.accent } else { c.text_secondary }),
+                                    )
+                                    .fill(if sel { c.accent_soft } else { c.container })
+                                    .stroke(Stroke::new(1.0_f32, if sel { c.accent } else { c.outline }))
+                                    .corner_radius(CornerRadius::same(5));
+                                    if ui.add(btn).clicked() {
+                                        self.app_range = ar;
+                                    }
+                                }
+                            });
+                        });
                         ui.add_space(6.0);
-                        if self.apps.is_empty() {
-                            ui.label(RichText::new("No app activity yet.").size(12.0).color(c.text_muted));
+                        let active_apps = match self.app_range {
+                            AppRange::Today => &self.apps_today,
+                            AppRange::Days7 => &self.apps_7d,
+                            AppRange::All => &self.apps_all,
+                        };
+                        if active_apps.is_empty() {
+                            ui.label(
+                                RichText::new("No app activity in this window yet.")
+                                    .size(12.0)
+                                    .color(c.text_muted),
+                            );
                         } else {
-                            for app in &self.apps {
+                            for app in active_apps {
                                 ui.horizontal(|ui| {
                                     ui.label(RichText::new(&app.app_name).size(12.0).color(c.text_primary));
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                         ui.label(
                                             RichText::new(format!(
-                                                "{} keys",
-                                                format_int_commas(app.total_keys as i64)
+                                                "{} keys · {:.1}m",
+                                                format_int_commas(app.total_keys as i64),
+                                                app.active_seconds / 60.0
                                             ))
-                                            .size(11.5)
+                                            .size(11.0)
                                             .color(c.text_muted),
                                         );
                                         ui.add_space(8.0);
@@ -498,6 +645,53 @@ impl AnalyticsView {
 
             ui.add_space(12.0);
 
+            // Typing Test progress trend chart
+            card_frame(c, 12, 18, 14).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.vertical(|ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new("TYPING TEST PROGRESS TREND")
+                                .size(10.5)
+                                .strong()
+                                .color(c.text_muted),
+                        );
+                        ui.add_space(8.0);
+                        for (lbl, filter) in [
+                            ("All", None),
+                            ("15s", Some(TestMode::Time15)),
+                            ("30s", Some(TestMode::Time30)),
+                            ("60s", Some(TestMode::Time60)),
+                            ("25w", Some(TestMode::Words25)),
+                            ("50w", Some(TestMode::Words50)),
+                        ] {
+                            let sel = self.test_mode_filter == filter;
+                            let btn = egui::Button::new(
+                                RichText::new(lbl)
+                                    .size(10.5)
+                                    .color(if sel { c.accent } else { c.text_secondary }),
+                            )
+                            .fill(if sel { c.accent_soft } else { c.container })
+                            .stroke(Stroke::new(1.0_f32, if sel { c.accent } else { c.outline }))
+                            .corner_radius(CornerRadius::same(5));
+                            if ui.add(btn).clicked() {
+                                self.test_mode_filter = filter;
+                            }
+                        }
+                    });
+                    ui.add_space(8.0);
+                    let mut filtered: Vec<&TestResult> = self
+                        .tests
+                        .iter()
+                        .filter(|t| self.test_mode_filter.is_none_or(|m| t.mode == m))
+                        .collect();
+                    filtered.reverse(); // chronological order
+                    render_test_trend_chart(ui, c, &filtered);
+                });
+            });
+
+            ui.add_space(12.0);
+
             // Recent typing tests
             card_frame(c, 12, 18, 14).show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -516,7 +710,7 @@ impl AnalyticsView {
                                 .color(c.text_muted),
                         );
                     } else {
-                        for t in &self.tests {
+                        for t in self.tests.iter().take(15) {
                             ui.horizontal(|ui| {
                                 ui.add_sized(
                                     [90.0, 20.0],
@@ -673,6 +867,123 @@ fn render_activity_heatmap(
             }
         }
     });
+}
+
+fn pr_cell(
+    ui: &mut egui::Ui,
+    c: ThemeColors,
+    label: &str,
+    value: &str,
+    sub: &str,
+    val_color: Color32,
+) {
+    ui.vertical(|ui| {
+        ui.label(RichText::new(label).size(9.5).strong().color(c.text_muted));
+        ui.add_space(2.0);
+        ui.label(RichText::new(value).size(18.0).strong().color(val_color));
+        ui.label(RichText::new(sub).size(10.5).color(c.text_secondary));
+    });
+}
+
+fn render_test_trend_chart(ui: &mut egui::Ui, c: ThemeColors, tests: &[&TestResult]) {
+    if tests.len() < 2 {
+        ui.label(
+            RichText::new("Complete at least 2 typing tests in this filter to view the WPM trend.")
+                .size(12.0)
+                .color(c.text_muted),
+        );
+        return;
+    }
+
+    let height = 115.0_f32;
+    let width = ui.available_width().max(240.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height + 18.0), Sense::hover());
+    let plot = Rect::from_min_max(
+        Pos2::new(rect.left() + 34.0, rect.top() + 8.0),
+        Pos2::new(rect.right() - 10.0, rect.top() + height - 4.0),
+    );
+    let painter = ui.painter();
+
+    painter.rect_filled(plot, CornerRadius::same(6), c.container);
+    painter.rect_stroke(
+        plot,
+        CornerRadius::same(6),
+        Stroke::new(1.0_f32, c.outline),
+        egui::StrokeKind::Inside,
+    );
+
+    let max_wpm = tests
+        .iter()
+        .map(|t| t.net_wpm)
+        .fold(20.0_f64, f64::max)
+        .max(20.0)
+        * 1.15;
+    let grid_max = (max_wpm / 10.0).ceil() * 10.0;
+
+    for frac in [0.0_f32, 0.5_f32, 1.0_f32] {
+        let y = plot.bottom() - frac * plot.height();
+        if frac > 0.0 && frac < 1.0 {
+            painter.line_segment(
+                [Pos2::new(plot.left(), y), Pos2::new(plot.right(), y)],
+                Stroke::new(1.0_f32, c.outline),
+            );
+        }
+        painter.text(
+            Pos2::new(plot.left() - 6.0, y),
+            egui::Align2::RIGHT_CENTER,
+            format!("{:.0}", grid_max * frac as f64),
+            egui::FontId::proportional(9.5),
+            c.text_muted,
+        );
+    }
+
+    let n = tests.len();
+    let pts: Vec<Pos2> = tests
+        .iter()
+        .enumerate()
+        .map(|(i, t)| {
+            let x = plot.left() + (i as f32 / (n - 1) as f32) * plot.width();
+            let fy = (t.net_wpm / grid_max).clamp(0.0, 1.0) as f32;
+            let y = plot.bottom() - fy * plot.height();
+            Pos2::new(x, y)
+        })
+        .collect();
+
+    let fill_top = Color32::from_rgba_unmultiplied(c.accent.r(), c.accent.g(), c.accent.b(), 34);
+    let fill_bot = Color32::from_rgba_unmultiplied(c.accent.r(), c.accent.g(), c.accent.b(), 4);
+    let mut mesh = Mesh::default();
+    for i in 0..pts.len() {
+        let p = pts[i];
+        mesh.colored_vertex(p, fill_top);
+        mesh.colored_vertex(Pos2::new(p.x, plot.bottom()), fill_bot);
+        if i + 1 < pts.len() {
+            let k = (i * 2) as u32;
+            mesh.add_triangle(k, k + 1, k + 2);
+            mesh.add_triangle(k + 2, k + 1, k + 3);
+        }
+    }
+    painter.add(egui::Shape::mesh(mesh));
+    painter.add(egui::Shape::line(pts.clone(), Stroke::new(2.0_f32, c.accent)));
+    for &p in &pts {
+        painter.circle_filled(p, 2.8, c.accent);
+    }
+
+    if let Some(pos) = resp.hover_pos() {
+        if plot.contains(pos) {
+            let frac = ((pos.x - plot.left()) / plot.width()).clamp(0.0, 1.0);
+            let idx = (frac * (n - 1) as f32).round() as usize;
+            let p = pts[idx];
+            let t = tests[idx];
+            painter.circle_filled(p, 4.5, c.text_primary);
+            resp.on_hover_text(format!(
+                "{} · {} — {:.0} WPM | {:.1}% acc",
+                t.mode.as_str(),
+                t.content_type.as_str(),
+                t.net_wpm,
+                t.accuracy_percent
+            ));
+        }
+    }
 }
 
 fn kpi(ui: &mut egui::Ui, c: ThemeColors, label: &str, value: &str, val_color: Color32) {

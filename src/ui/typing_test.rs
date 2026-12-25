@@ -1,4 +1,4 @@
-use crate::domain::{TestContentType, TestMode, TypingTestEngine};
+use crate::domain::{CaretStyle, TestContentType, TestMode, TypingTestEngine};
 use crate::services::StorageService;
 use crate::ui::theme::{accent_card_frame, card_frame, ThemeColors};
 use eframe::egui::{self, Color32, Key, Mesh, Pos2, Rect, RichText, Sense, Stroke, TextFormat, Vec2};
@@ -7,9 +7,14 @@ pub struct TypingTestView {
     pub engine: TypingTestEngine,
     pub selected_mode: TestMode,
     pub selected_content: TestContentType,
+    pub include_punctuation: bool,
+    pub include_numbers: bool,
+    pub custom_text_input: String,
     pub focused: bool,
     pub saved_current: bool,
     pub weak_key_note: Option<String>,
+    pub pb_before_test: Option<f64>,
+    tab_armed: bool,
 }
 
 impl TypingTestView {
@@ -20,43 +25,80 @@ impl TypingTestView {
             engine,
             selected_mode: TestMode::Time30,
             selected_content: TestContentType::Words,
+            include_punctuation: false,
+            include_numbers: false,
+            custom_text_input: String::new(),
             focused: true,
             saved_current: false,
             weak_key_note: None,
+            pb_before_test: None,
+            tab_armed: false,
         }
     }
 
     pub fn start_new_test(&mut self, storage: &StorageService) {
-        if self.selected_content == TestContentType::WeakKeys {
-            let top = storage.get_top_weak_keys(6);
-            let chars: Vec<char> = top
-                .iter()
-                .map(|w| w.key)
-                .filter(|c| !c.is_whitespace())
-                .collect();
-            if chars.is_empty() {
-                self.weak_key_note = Some(
-                    "No weak keys recorded yet — using balanced words until you complete a test."
-                        .to_string(),
-                );
-                self.engine
-                    .start(self.selected_mode, TestContentType::WeakKeys, None);
-            } else {
-                let preview = chars
+        self.pb_before_test = storage.get_best_test_wpm(self.selected_mode, self.selected_content);
+        self.tab_armed = false;
+
+        match self.selected_content {
+            TestContentType::WeakKeys => {
+                let top = storage.get_top_weak_keys(6);
+                let chars: Vec<char> = top
                     .iter()
-                    .map(|c| format!("'{c}'"))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                self.weak_key_note = Some(format!("Targeting weak keys: {preview}"));
-                self.engine.start_weak_keys(self.selected_mode, &chars);
+                    .map(|w| w.key)
+                    .filter(|c| !c.is_whitespace())
+                    .collect();
+                if chars.is_empty() {
+                    self.weak_key_note = Some(
+                        "No weak keys recorded yet — using balanced words until you complete a test."
+                            .to_string(),
+                    );
+                    self.engine
+                        .start(self.selected_mode, TestContentType::WeakKeys, None);
+                } else {
+                    let preview = chars
+                        .iter()
+                        .map(|c| format!("'{c}'"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    self.weak_key_note = Some(format!("Targeting weak keys: {preview}"));
+                    self.engine.start_weak_keys(self.selected_mode, &chars);
+                }
             }
-        } else {
-            self.weak_key_note = None;
-            self.engine
-                .start(self.selected_mode, self.selected_content, None);
+            TestContentType::Words => {
+                self.weak_key_note = None;
+                if self.include_punctuation || self.include_numbers {
+                    self.engine.start_words_with_options(
+                        self.selected_mode,
+                        self.include_punctuation,
+                        self.include_numbers,
+                    );
+                } else {
+                    self.engine
+                        .start(self.selected_mode, TestContentType::Words, None);
+                }
+            }
+            TestContentType::Custom => {
+                let trimmed = self.custom_text_input.trim();
+                if trimmed.is_empty() {
+                    self.weak_key_note = Some("Paste text below and click Use Text to practice it.".to_string());
+                    self.engine
+                        .start(self.selected_mode, TestContentType::Custom, None);
+                } else {
+                    self.weak_key_note = None;
+                    let normalized = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+                    self.engine
+                        .start(self.selected_mode, TestContentType::Custom, Some(&normalized));
+                }
+            }
+            _ => {
+                self.weak_key_note = None;
+                self.engine
+                    .start(self.selected_mode, self.selected_content, None);
+            }
         }
         self.saved_current = false;
-        self.focused = true;
+        self.focused = self.selected_content != TestContentType::Custom || !self.custom_text_input.trim().is_empty();
     }
 
     pub fn is_active(&self) -> bool {
@@ -79,8 +121,14 @@ impl TypingTestView {
         }
     }
 
-    pub fn render(&mut self, ui: &mut egui::Ui, c: ThemeColors, storage: &StorageService) {
-        if self.focused {
+    pub fn render(
+        &mut self,
+        ui: &mut egui::Ui,
+        c: ThemeColors,
+        storage: &StorageService,
+        caret_style: CaretStyle,
+    ) {
+        if self.focused && !ui.ctx().wants_keyboard_input() {
             let events = ui.input(|i| i.events.clone());
             for ev in events {
                 match ev {
@@ -92,13 +140,29 @@ impl TypingTestView {
                         self.start_new_test(storage);
                     }
                     egui::Event::Key {
+                        key: Key::Tab,
+                        pressed: true,
+                        ..
+                    } => {
+                        self.tab_armed = true;
+                    }
+                    egui::Event::Key {
+                        key: Key::Enter,
+                        pressed: true,
+                        ..
+                    } if self.tab_armed => {
+                        self.start_new_test(storage);
+                    }
+                    egui::Event::Key {
                         key: Key::Backspace,
                         pressed: true,
                         ..
                     } => {
+                        self.tab_armed = false;
                         self.engine.backspace();
                     }
                     egui::Event::Text(text) => {
+                        self.tab_armed = false;
                         if !self.engine.is_finished {
                             for ch in text.chars() {
                                 if !ch.is_control() {
@@ -124,7 +188,7 @@ impl TypingTestView {
                             .color(c.text_primary),
                     );
                     ui.label(
-                        RichText::new("Click the text box below and start typing. Press Esc to restart.")
+                        RichText::new("Click the text box below and start typing. Press Esc or Tab+Enter to restart.")
                             .size(12.5)
                             .color(c.text_secondary),
                     );
@@ -168,6 +232,7 @@ impl TypingTestView {
                         ("Quotes", TestContentType::Quotes),
                         ("Code", TestContentType::Code),
                         ("Weak Keys", TestContentType::WeakKeys),
+                        ("Custom", TestContentType::Custom),
                     ];
                     for (lbl, ct) in types {
                         let sel = self.selected_content == ct;
@@ -176,8 +241,41 @@ impl TypingTestView {
                             self.start_new_test(storage);
                         }
                     }
+
+                    if self.selected_content == TestContentType::Words {
+                        ui.add_space(10.0);
+                        ui.label(RichText::new("OPTS").size(10.5).strong().color(c.text_muted));
+                        if chip_button(ui, c, "Punctuation", self.include_punctuation) {
+                            self.include_punctuation = !self.include_punctuation;
+                            self.start_new_test(storage);
+                        }
+                        if chip_button(ui, c, "Numbers", self.include_numbers) {
+                            self.include_numbers = !self.include_numbers;
+                            self.start_new_test(storage);
+                        }
+                    }
                 });
             });
+
+            if self.selected_content == TestContentType::Custom {
+                ui.add_space(8.0);
+                card_frame(c, 10, 14, 10).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.vertical(|ui| {
+                        ui.add(
+                            egui::TextEdit::multiline(&mut self.custom_text_input)
+                                .hint_text("Paste any paragraph or code snippet to practice...")
+                                .desired_rows(2)
+                                .desired_width(ui.available_width()),
+                        );
+                        ui.add_space(6.0);
+                        if ui.button(RichText::new("Use Text").size(12.0).color(c.accent)).clicked() {
+                            self.start_new_test(storage);
+                            self.focused = true;
+                        }
+                    });
+                });
+            }
 
             if let Some(note) = &self.weak_key_note {
                 ui.add_space(6.0);
@@ -225,6 +323,7 @@ impl TypingTestView {
                         self.engine.target_chars(),
                         self.engine.typed_chars(),
                         self.engine.is_finished,
+                        caret_style,
                         c,
                     );
                     ui.label(job);
@@ -233,6 +332,7 @@ impl TypingTestView {
 
             if resp.interact(egui::Sense::click()).clicked() {
                 self.focused = true;
+                ui.memory_mut(|m| m.surrender_focus(ui.id()));
             }
 
             if self.engine.is_finished {
@@ -241,12 +341,31 @@ impl TypingTestView {
                     accent_card_frame(c, 12, 20, 16).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.vertical(|ui| {
-                            ui.label(
-                                RichText::new("TEST COMPLETE")
-                                    .size(11.0)
-                                    .strong()
-                                    .color(c.accent),
-                            );
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("TEST COMPLETE")
+                                        .size(11.0)
+                                        .strong()
+                                        .color(c.accent),
+                                );
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    let pb_text = match self.pb_before_test {
+                                        Some(prev) if res.net_wpm > prev => {
+                                            format!("New Personal Best (+{:.1} WPM)", res.net_wpm - prev)
+                                        }
+                                        Some(prev) => {
+                                            format!("{:+.1} WPM vs best ({:.0})", res.net_wpm - prev, prev)
+                                        }
+                                        None => "First recorded test in this mode".to_string(),
+                                    };
+                                    let pb_col = match self.pb_before_test {
+                                        Some(prev) if res.net_wpm > prev => c.accent,
+                                        None => c.accent,
+                                        _ => c.text_secondary,
+                                    };
+                                    ui.label(RichText::new(pb_text).size(11.5).strong().color(pb_col));
+                                });
+                            });
                             ui.add_space(8.0);
                             ui.columns(4, |cols| {
                                 result_stat(&mut cols[0], c, "Net WPM", &format!("{:.0}", res.net_wpm));
@@ -436,6 +555,7 @@ fn build_prompt_job(
     target: &[char],
     typed: &[char],
     is_finished: bool,
+    caret_style: CaretStyle,
     c: ThemeColors,
 ) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
@@ -463,13 +583,29 @@ fn build_prompt_job(
                 }
             }
         } else if i == typed.len() && !is_finished {
-            TextFormat {
-                font_id: font.clone(),
-                color: c.accent,
-                background: c.accent_soft,
-                underline: Stroke::new(1.5_f32, c.accent),
-                line_height: Some(30.0),
-                ..Default::default()
+            match caret_style {
+                CaretStyle::Underline => TextFormat {
+                    font_id: font.clone(),
+                    color: c.accent,
+                    background: c.accent_soft,
+                    underline: Stroke::new(2.0_f32, c.accent),
+                    line_height: Some(30.0),
+                    ..Default::default()
+                },
+                CaretStyle::Block => TextFormat {
+                    font_id: font.clone(),
+                    color: c.bg,
+                    background: c.accent,
+                    line_height: Some(30.0),
+                    ..Default::default()
+                },
+                CaretStyle::Bar => TextFormat {
+                    font_id: font.clone(),
+                    color: c.accent,
+                    background: c.accent_soft,
+                    line_height: Some(30.0),
+                    ..Default::default()
+                },
             }
         } else {
             TextFormat {

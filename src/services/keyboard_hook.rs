@@ -10,6 +10,10 @@ const WM_SYSKEYDOWN: WPARAM = 0x0104;
 const WM_SYSKEYUP: WPARAM = 0x0105;
 const VK_PROCESSKEY: u32 = 0xE5;
 const VK_PACKET: u32 = 0xE7;
+const VK_CONTROL: i32 = 0x11;
+const VK_MENU: i32 = 0x12;
+const VK_LWIN: i32 = 0x5B;
+const VK_RWIN: i32 = 0x5C;
 
 #[repr(C)]
 struct KbdLlHookStruct {
@@ -20,7 +24,7 @@ struct KbdLlHookStruct {
     dw_extra_info: usize,
 }
 
-type HookCallbackFn = Arc<dyn Fn(KeyCategory) + Send + Sync>;
+type HookCallbackFn = Arc<dyn Fn(Option<KeyCategory>, bool) + Send + Sync>;
 
 struct HookState {
     pressed: HashSet<u32>,
@@ -35,10 +39,10 @@ fn state_slot() -> &'static Mutex<Option<HookState>> {
 }
 
 /// Installs the global WH_KEYBOARD_LL hook on the current message-pumping thread.
-/// Emits only coarse KeyCategory values — never logs or stores typed characters.
+/// Emits only coarse KeyCategory values and a boolean shortcut flag — never logs typed characters.
 pub fn install<F>(callback: F) -> bool
 where
-    F: Fn(KeyCategory) + Send + Sync + 'static,
+    F: Fn(Option<KeyCategory>, bool) + Send + Sync + 'static,
 {
     let mut guard = state_slot().lock().unwrap();
     if guard.is_some() {
@@ -71,7 +75,7 @@ pub fn uninstall() {
 
 extern "system" fn hook_proc(n_code: i32, w_param: WPARAM, l_param: LPARAM) -> LRESULT {
     let mut next_hook = 0isize;
-    let mut emit: Option<(KeyCategory, HookCallbackFn)> = None;
+    let mut emit: Option<(Option<KeyCategory>, bool, HookCallbackFn)> = None;
 
     if n_code >= 0 && l_param != 0 {
         let kbd = unsafe { &*(l_param as *const KbdLlHookStruct) };
@@ -81,15 +85,20 @@ extern "system" fn hook_proc(n_code: i32, w_param: WPARAM, l_param: LPARAM) -> L
             if let Some(st) = guard.as_mut() {
                 next_hook = st.hook_handle;
                 if w_param == WM_KEYDOWN || w_param == WM_SYSKEYDOWN {
-                    let cat = if vk == VK_PACKET {
-                        Some(KeyCategory::Letter)
+                    if vk == VK_PACKET {
+                        emit = Some((Some(KeyCategory::Letter), false, Arc::clone(&st.callback)));
                     } else if st.pressed.insert(vk) {
-                        classify_key(vk)
-                    } else {
-                        None
-                    };
-                    if let Some(cat) = cat {
-                        emit = Some((cat, Arc::clone(&st.callback)));
+                        let is_mod = is_modifier_key(vk);
+                        let is_shortcut = !is_mod && unsafe {
+                            (GetAsyncKeyState(VK_CONTROL) as u16 & 0x8000) != 0
+                                || (GetAsyncKeyState(VK_MENU) as u16 & 0x8000) != 0
+                                || (GetAsyncKeyState(VK_LWIN) as u16 & 0x8000) != 0
+                                || (GetAsyncKeyState(VK_RWIN) as u16 & 0x8000) != 0
+                        };
+                        let cat = if is_shortcut { None } else { classify_key(vk) };
+                        if cat.is_some() || is_shortcut {
+                            emit = Some((cat, is_shortcut, Arc::clone(&st.callback)));
+                        }
                     }
                 } else if w_param == WM_KEYUP || w_param == WM_SYSKEYUP {
                     st.pressed.remove(&vk);
@@ -98,11 +107,18 @@ extern "system" fn hook_proc(n_code: i32, w_param: WPARAM, l_param: LPARAM) -> L
         }
     }
 
-    if let Some((cat, cb)) = emit {
-        cb(cat);
+    if let Some((cat, is_shortcut, cb)) = emit {
+        cb(cat, is_shortcut);
     }
 
     unsafe { CallNextHookEx(next_hook, n_code, w_param, l_param) }
+}
+
+fn is_modifier_key(vk: u32) -> bool {
+    matches!(
+        vk,
+        0x10 | 0x11 | 0x12 | 0x5B | 0x5C | 0xA0..=0xA5
+    )
 }
 
 fn classify_key(vk: u32) -> Option<KeyCategory> {
@@ -127,4 +143,5 @@ extern "system" {
     ) -> isize;
     fn UnhookWindowsHookEx(hhk: isize) -> i32;
     fn CallNextHookEx(hhk: isize, n_code: i32, w_param: WPARAM, l_param: LPARAM) -> LRESULT;
+    fn GetAsyncKeyState(v_key: i32) -> i16;
 }

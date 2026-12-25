@@ -94,7 +94,7 @@ impl WordBank {
         match content_type {
             TestContentType::Quotes => Self::join_until_words(QUOTES, word_count, &mut rng),
             TestContentType::Code => Self::join_until_words(CODE_SNIPPETS, word_count, &mut rng),
-            TestContentType::Words | TestContentType::WeakKeys => {
+            TestContentType::Words | TestContentType::WeakKeys | TestContentType::Custom => {
                 let mut words = Vec::with_capacity(word_count);
                 for _ in 0..word_count {
                     words.push(COMMON_WORDS[rng.next_usize(COMMON_WORDS.len())]);
@@ -102,6 +102,52 @@ impl WordBank {
                 words.join(" ")
             }
         }
+    }
+
+    pub fn generate_words_with_options(
+        word_count: usize,
+        include_punctuation: bool,
+        include_numbers: bool,
+    ) -> String {
+        let mut rng = XorShift64::from_clock();
+        let puncts = [",", ".", ".", ";", "!", "?"];
+        let mut words: Vec<String> = Vec::with_capacity(word_count);
+        let mut capitalize_next = include_punctuation;
+
+        for _ in 0..word_count {
+            if include_numbers && rng.next_usize(10) == 0 {
+                let len = 1 + rng.next_usize(4);
+                let mut num = String::with_capacity(len);
+                for _ in 0..len {
+                    let d = (b'0' + (rng.next_usize(10) as u8)) as char;
+                    num.push(d);
+                }
+                words.push(num);
+                continue;
+            }
+
+            let raw = COMMON_WORDS[rng.next_usize(COMMON_WORDS.len())];
+            let mut w = if capitalize_next {
+                let mut chars = raw.chars();
+                match chars.next() {
+                    Some(first) => first.to_ascii_uppercase().to_string() + chars.as_str(),
+                    None => String::new(),
+                }
+            } else {
+                raw.to_string()
+            };
+            capitalize_next = false;
+
+            if include_punctuation && rng.next_usize(5) == 0 {
+                let p = puncts[rng.next_usize(puncts.len())];
+                w.push_str(p);
+                if p == "." || p == "!" || p == "?" {
+                    capitalize_next = true;
+                }
+            }
+            words.push(w);
+        }
+        words.join(" ")
     }
 
     pub fn generate_weak_keys(weak_chars: &[char], word_count: usize) -> String {
@@ -169,5 +215,11 @@ mod tests {
     fn weak_key_generator_falls_back_when_empty() {
         let text = WordBank::generate_weak_keys(&[], 10);
         assert_eq!(text.split_whitespace().count(), 10);
+    }
+
+    #[test]
+    fn words_with_options_generates_requested_count() {
+        let text = WordBank::generate_words_with_options(40, true, true);
+        assert_eq!(text.split_whitespace().count(), 40);
     }
 }

@@ -1,4 +1,4 @@
-use crate::domain::TrayMetricMode;
+use crate::domain::{CaretStyle, TrayMetricMode};
 use crate::services::SharedState;
 use crate::ui::theme::{card_frame, ThemeColors};
 use eframe::egui::{self, CornerRadius, RichText, Stroke};
@@ -63,6 +63,15 @@ pub fn render(ui: &mut egui::Ui, c: ThemeColors, shared: &Arc<SharedState>) {
                     .checkbox(
                         &mut cfg.hud_lock_position,
                         RichText::new("Lock HUD position (prevent accidental dragging)")
+                            .size(13.5)
+                            .color(c.text_primary),
+                    )
+                    .changed();
+                ui.add_space(10.0);
+                changed |= ui
+                    .checkbox(
+                        &mut cfg.hud_click_through,
+                        RichText::new("Click-through mode (mouse clicks pass through pill; toggle back here or in tray)")
                             .size(13.5)
                             .color(c.text_primary),
                     )
@@ -154,6 +163,82 @@ pub fn render(ui: &mut egui::Ui, c: ThemeColors, shared: &Arc<SharedState>) {
                     TrayMetricMode::DailyGoalPercent => "Displays progress toward your daily keystroke goal (highlights at 100%).",
                 };
                 ui.label(RichText::new(hint).size(12.0).color(c.text_secondary));
+            });
+        });
+
+        ui.add_space(14.0);
+
+        card_frame(c, 12, 20, 18).show(ui, |ui| {
+            ui.set_width(ui.available_width().min(600.0));
+            ui.vertical(|ui| {
+                ui.label(
+                    RichText::new("TRACKER ERGONOMICS & SHORTCUTS")
+                        .size(10.5)
+                        .strong()
+                        .color(c.text_muted),
+                );
+                ui.add_space(10.0);
+                changed |= ui
+                    .checkbox(
+                        &mut cfg.global_pause_hotkey_enabled,
+                        RichText::new("Enable global Pause/Resume hotkey (Ctrl+Alt+P)")
+                            .size(13.0)
+                            .color(c.text_primary),
+                    )
+                    .changed();
+                ui.add_space(10.0);
+                changed |= ui
+                    .checkbox(
+                        &mut cfg.break_reminder_enabled,
+                        RichText::new("Show tray break reminder after sustained typing")
+                            .size(13.0)
+                            .color(c.text_primary),
+                    )
+                    .changed();
+                if cfg.break_reminder_enabled {
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Remind after").size(12.5).color(c.text_secondary));
+                        let mut mins = cfg.break_reminder_minutes.clamp(10, 180);
+                        if ui.add(egui::Slider::new(&mut mins, 10..=180).suffix(" min")).changed() {
+                            cfg.break_reminder_minutes = mins;
+                            changed = true;
+                        }
+                    });
+                }
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Idle timeout (Active Time)").size(12.5).color(c.text_secondary));
+                    let mut secs = cfg.idle_timeout_seconds.clamp(2, 30);
+                    if ui.add(egui::Slider::new(&mut secs, 2..=30).suffix("s")).changed() {
+                        cfg.idle_timeout_seconds = secs;
+                        changed = true;
+                    }
+                });
+                ui.add_space(14.0);
+                ui.label(RichText::new("TYPING TEST CARET STYLE").size(10.0).strong().color(c.text_muted));
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    for (lbl, style) in [
+                        ("Underline", CaretStyle::Underline),
+                        ("Block", CaretStyle::Block),
+                        ("Highlight", CaretStyle::Bar),
+                    ] {
+                        let sel = cfg.test_caret_style == style;
+                        let btn = egui::Button::new(
+                            RichText::new(lbl)
+                                .size(12.0)
+                                .color(if sel { c.accent } else { c.text_primary }),
+                        )
+                        .fill(if sel { c.accent_soft } else { c.container })
+                        .stroke(Stroke::new(1.0_f32, if sel { c.accent } else { c.outline }))
+                        .corner_radius(CornerRadius::same(6));
+                        if ui.add(btn).clicked() {
+                            cfg.test_caret_style = style;
+                            changed = true;
+                        }
+                    }
+                });
             });
         });
     });

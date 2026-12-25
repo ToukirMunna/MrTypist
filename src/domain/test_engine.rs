@@ -94,6 +94,20 @@ impl TypingTestEngine {
         self.start(mode, TestContentType::WeakKeys, Some(&text));
     }
 
+    pub fn start_words_with_options(
+        &mut self,
+        mode: TestMode,
+        include_punctuation: bool,
+        include_numbers: bool,
+    ) {
+        let text = WordBank::generate_words_with_options(
+            mode.target_word_count(),
+            include_punctuation,
+            include_numbers,
+        );
+        self.start(mode, TestContentType::Words, Some(&text));
+    }
+
     pub fn type_char(&mut self, ch: char) {
         if self.is_finished || self.typed_chars.len() >= self.target_chars.len() {
             return;

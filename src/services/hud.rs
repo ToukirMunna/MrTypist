@@ -19,6 +19,9 @@ const WS_POPUP: DWORD = 0x8000_0000;
 const WS_EX_LAYERED: DWORD = 0x0008_0000;
 const WS_EX_TOPMOST: DWORD = 0x0000_0008;
 const WS_EX_TOOLWINDOW: DWORD = 0x0000_0080;
+const WS_EX_TRANSPARENT: DWORD = 0x0000_0020;
+const GWL_EXSTYLE: i32 = -20;
+const SWP_FRAMECHANGED: UINT = 0x0020;
 const HWND_TOPMOST: HWND = -1;
 const HWND_NOTOPMOST: HWND = -2;
 const SWP_NOMOVE: UINT = 0x0002;
@@ -91,6 +94,7 @@ pub struct HudWindow {
     hwnd: HWND,
     visible: bool,
     topmost: bool,
+    click_through: bool,
     show_stats: bool,
     width: i32,
     height: i32,
@@ -152,6 +156,7 @@ impl HudWindow {
             hwnd,
             visible: false,
             topmost,
+            click_through: false,
             show_stats,
             width: HUD_WIDTH,
             height,
@@ -295,6 +300,31 @@ impl HudWindow {
                 0,
                 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    pub fn set_click_through(&mut self, click_through: bool) {
+        if self.click_through == click_through || self.hwnd == 0 {
+            return;
+        }
+        self.click_through = click_through;
+        unsafe {
+            let ex = GetWindowLongW(self.hwnd, GWL_EXSTYLE) as DWORD;
+            let next = if click_through {
+                ex | WS_EX_TRANSPARENT
+            } else {
+                ex & !WS_EX_TRANSPARENT
+            };
+            SetWindowLongW(self.hwnd, GWL_EXSTYLE, next as i32);
+            SetWindowPos(
+                self.hwnd,
+                0,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
             );
         }
     }
@@ -560,6 +590,8 @@ extern "system" {
     fn DestroyWindow(hwnd: HWND) -> BOOL;
     fn LoadCursorW(h_instance: HINSTANCE, lp_cursor_name: *const u16) -> HCURSOR;
     fn SetWindowPos(hwnd: HWND, hwnd_after: HWND, x: i32, y: i32, cx: i32, cy: i32, flags: UINT) -> BOOL;
+    fn GetWindowLongW(hwnd: HWND, n_index: i32) -> i32;
+    fn SetWindowLongW(hwnd: HWND, n_index: i32, dw_new_long: i32) -> i32;
     fn GetWindowRect(hwnd: HWND, lp_rect: *mut RECT) -> BOOL;
     fn ReleaseCapture() -> BOOL;
     fn SendMessageW(hwnd: HWND, msg: UINT, w_param: WPARAM, l_param: LPARAM) -> LRESULT;

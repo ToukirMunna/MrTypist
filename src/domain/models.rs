@@ -93,6 +93,7 @@ pub enum TestContentType {
     Quotes,
     Code,
     WeakKeys,
+    Custom,
 }
 
 impl TestContentType {
@@ -102,6 +103,7 @@ impl TestContentType {
             Self::Quotes => "Quotes",
             Self::Code => "Code",
             Self::WeakKeys => "WeakKeys",
+            Self::Custom => "Custom",
         }
     }
 }
@@ -120,8 +122,53 @@ impl FromStr for TestContentType {
             "Quotes" => Ok(Self::Quotes),
             "Code" => Ok(Self::Code),
             "WeakKeys" => Ok(Self::WeakKeys),
+            "Custom" => Ok(Self::Custom),
             _ => Err(()),
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CaretStyle {
+    #[default]
+    Underline = 0,
+    Block = 1,
+    Bar = 2,
+}
+
+impl Serialize for CaretStyle {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_i32(*self as i32)
+    }
+}
+
+impl<'de> Deserialize<'de> for CaretStyle {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = CaretStyle;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("caret style int (0/1/2) or string")
+            }
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(match v {
+                    1 => CaretStyle::Block,
+                    2 => CaretStyle::Bar,
+                    _ => CaretStyle::Underline,
+                })
+            }
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                self.visit_i64(v as i64)
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(match v {
+                    "Block" | "block" => CaretStyle::Block,
+                    "Bar" | "bar" => CaretStyle::Bar,
+                    _ => CaretStyle::Underline,
+                })
+            }
+        }
+        deserializer.deserialize_any(Visitor)
     }
 }
 
@@ -232,6 +279,7 @@ pub struct TypingStats {
     pub avg_burst_keys: f64,
     pub longest_burst_keys: i32,
     pub pause_count: i32,
+    pub shortcut_count: i32,
 }
 
 #[derive(Debug, Clone)]
@@ -271,6 +319,7 @@ pub struct DailyStat {
     pub punct_keys: i32,
     pub whitespace_keys: i32,
     pub avg_cadence_ms: f64,
+    pub shortcut_keys: i32,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -288,6 +337,16 @@ pub struct AppUsageStat {
     pub active_seconds: f64,
     pub peak_wpm: f64,
     pub avg_wpm: f64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PersonalRecords {
+    pub best_test_wpm: f64,
+    pub best_test_label: String,
+    pub best_day_keys: i32,
+    pub best_day_date: String,
+    pub overall_peak_wpm: f64,
+    pub longest_streak_days: i32,
 }
 
 #[derive(Debug, Clone, Copy, Default)]

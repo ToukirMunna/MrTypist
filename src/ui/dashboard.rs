@@ -268,6 +268,49 @@ pub fn render(
                     ui.add_space(4.0);
                     paint_thin_bar(ui, c, (ratio as f32 / 25.0).clamp(0.0, 1.0), meter_color);
                 });
+
+                ui.add_space(12.0);
+
+                // Burst & Pause Rhythm card
+                card_frame(c, 12, 18, 14).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new("BURST & PAUSE RHYTHM")
+                            .size(10.5)
+                            .strong()
+                            .color(c.text_muted),
+                    );
+                    ui.add_space(10.0);
+                    ui.columns(2, |sc| {
+                        mini_stat(
+                            &mut sc[0],
+                            c,
+                            "Avg Burst",
+                            &format!("{:.0} keys", stats.avg_burst_keys),
+                        );
+                        mini_stat(
+                            &mut sc[1],
+                            c,
+                            "Longest Burst",
+                            &format!("{} keys", stats.longest_burst_keys),
+                        );
+                    });
+                    ui.add_space(8.0);
+                    ui.columns(2, |sc| {
+                        mini_stat(
+                            &mut sc[0],
+                            c,
+                            "Pauses",
+                            &format!("{}", stats.pause_count),
+                        );
+                        mini_stat(
+                            &mut sc[1],
+                            c,
+                            "Shortcuts",
+                            &format_int_commas(stats.shortcut_count as i64),
+                        );
+                    });
+                });
             });
 
             // Right column: Top Apps + Last Typing Test

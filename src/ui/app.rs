@@ -221,10 +221,12 @@ impl eframe::App for MrTypistApp {
                     }
                 }
                 NavSection::Test => {
-                    self.test_view.render(ui, c, &self.shared.storage);
+                    let caret_style = self.shared.settings.lock().unwrap().test_caret_style;
+                    self.test_view.render(ui, c, &self.shared.storage, caret_style);
                 }
                 NavSection::Analytics => {
-                    self.analytics_view.render(ui, c, &self.shared.storage);
+                    let daily_goal = self.shared.settings.lock().unwrap().daily_key_goal;
+                    self.analytics_view.render(ui, c, &self.shared.storage, daily_goal);
                 }
                 NavSection::Hud => {
                     hud_settings::render(ui, c, &self.shared);
