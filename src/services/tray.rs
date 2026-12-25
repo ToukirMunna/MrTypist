@@ -1,5 +1,5 @@
 use crate::services::win32::{
-    to_wide, AppendMenuW, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos,
+    to_wide, AppendMenuW, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos, PostMessageW,
     SetForegroundWindow, TrackPopupMenu, BOOL, DWORD, HBITMAP, HDC, HFONT, HGDIOBJ, HICON, HWND,
     POINT, UINT,
 };
@@ -23,6 +23,7 @@ const MF_STRING: UINT = 0x0000;
 const MF_SEPARATOR: UINT = 0x0800;
 const TPM_RIGHTBUTTON: UINT = 0x0002;
 const TPM_BOTTOMALIGN: UINT = 0x0020;
+const WM_NULL: UINT = 0x0000;
 
 #[repr(C)]
 struct NotifyIconDataW {
@@ -137,36 +138,6 @@ impl TrayIcon {
         }
     }
 
-    pub fn show_context_menu(&self) {
-        unsafe {
-            let menu = CreatePopupMenu();
-            if menu == 0 {
-                return;
-            }
-            let open = to_wide("Open MrTypist");
-            let hud = to_wide("Toggle Floating HUD");
-            let exit = to_wide("Exit");
-            AppendMenuW(menu, MF_STRING, CMD_OPEN_MAIN, open.as_ptr());
-            AppendMenuW(menu, MF_STRING, CMD_TOGGLE_HUD, hud.as_ptr());
-            AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-            AppendMenuW(menu, MF_STRING, CMD_EXIT, exit.as_ptr());
-
-            let mut pt = POINT::default();
-            GetCursorPos(&mut pt);
-            SetForegroundWindow(self.hwnd);
-            TrackPopupMenu(
-                menu,
-                TPM_RIGHTBUTTON | TPM_BOTTOMALIGN,
-                pt.x,
-                pt.y,
-                0,
-                self.hwnd,
-                std::ptr::null(),
-            );
-            DestroyMenu(menu);
-        }
-    }
-
     fn base_nid(&self, flags: UINT) -> NotifyIconDataW {
         NotifyIconDataW {
             cb_size: std::mem::size_of::<NotifyIconDataW>() as DWORD,
@@ -197,6 +168,38 @@ impl Drop for TrayIcon {
                 DestroyIcon(self.current_icon);
             }
         }
+    }
+}
+
+/// Displays the tray context menu without holding any application mutex.
+pub fn show_context_menu(hwnd: HWND) {
+    unsafe {
+        let menu = CreatePopupMenu();
+        if menu == 0 {
+            return;
+        }
+        let open = to_wide("Open MrTypist");
+        let hud = to_wide("Toggle Floating HUD");
+        let exit = to_wide("Exit");
+        AppendMenuW(menu, MF_STRING, CMD_OPEN_MAIN, open.as_ptr());
+        AppendMenuW(menu, MF_STRING, CMD_TOGGLE_HUD, hud.as_ptr());
+        AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+        AppendMenuW(menu, MF_STRING, CMD_EXIT, exit.as_ptr());
+
+        let mut pt = POINT::default();
+        GetCursorPos(&mut pt);
+        SetForegroundWindow(hwnd);
+        TrackPopupMenu(
+            menu,
+            TPM_RIGHTBUTTON | TPM_BOTTOMALIGN,
+            pt.x,
+            pt.y,
+            0,
+            hwnd,
+            std::ptr::null(),
+        );
+        PostMessageW(hwnd, WM_NULL, 0, 0);
+        DestroyMenu(menu);
     }
 }
 

@@ -1,10 +1,11 @@
 use crate::domain::TypingStats;
 use crate::services::theme_service::Palette;
 use crate::services::win32::{
-    to_wide, AppendMenuW, CreatePopupMenu, DefWindowProcW, DestroyMenu, GetCursorPos,
-    GetModuleHandleW, GetSystemMetrics, SetForegroundWindow, ShowWindow, SystemParametersInfoW,
-    TrackPopupMenu, BOOL, DWORD, HBITMAP, HBRUSH, HCURSOR, HDC, HFONT, HGDIOBJ, HICON, HINSTANCE,
-    HMENU, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, SW_HIDE, SW_SHOW, UINT, WPARAM,
+    to_wide, AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos,
+    GetModuleHandleW, GetSystemMetrics, PostMessageW, SetForegroundWindow, ShowWindow,
+    SystemParametersInfoW, TrackPopupMenu, BOOL, DWORD, HBITMAP, HBRUSH, HCURSOR, HDC, HFONT,
+    HGDIOBJ, HICON, HINSTANCE, HMENU, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, SW_HIDE, SW_SHOW,
+    UINT, WPARAM,
 };
 use std::ffi::c_void;
 
@@ -23,11 +24,8 @@ const SWP_NOMOVE: UINT = 0x0002;
 const SWP_NOSIZE: UINT = 0x0001;
 const SWP_NOACTIVATE: UINT = 0x0010;
 const ULW_ALPHA: DWORD = 0x0000_0002;
-const WM_LBUTTONDOWN: UINT = 0x0201;
-const WM_RBUTTONUP: UINT = 0x0205;
+const WM_NULL: UINT = 0x0000;
 const WM_NCLBUTTONDOWN: UINT = 0x00A1;
-const WM_EXITSIZEMOVE: UINT = 0x0232;
-const WM_COMMAND: UINT = 0x0111;
 const HTCAPTION: WPARAM = 2;
 const MF_STRING: UINT = 0x0000;
 const MF_CHECKED: UINT = 0x0008;
@@ -159,95 +157,10 @@ impl HudWindow {
         }
     }
 
-    pub fn hwnd(&self) -> HWND {
-        self.hwnd
-    }
-
-    pub fn set_visible(&mut self, visible: bool) {
-        if self.visible == visible || self.hwnd == 0 {
-            return;
-        }
-        self.visible = visible;
-        unsafe {
-            ShowWindow(self.hwnd, if visible { SW_SHOW } else { SW_HIDE });
-        }
-    }
-
-    pub fn set_topmost(&mut self, topmost: bool) {
-        if self.topmost == topmost || self.hwnd == 0 {
-            return;
-        }
-        self.topmost = topmost;
-        unsafe {
-            SetWindowPos(
-                self.hwnd,
-                if topmost { HWND_TOPMOST } else { HWND_NOTOPMOST },
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
-        }
-    }
-
-    pub fn get_position(&self) -> Option<(f64, f64)> {
-        if self.hwnd == 0 {
-            return None;
-        }
-        let mut r = RECT::default();
-        unsafe {
-            if GetWindowRect(self.hwnd, &mut r) != 0 {
-                return Some((r.left as f64, r.top as f64));
-            }
-        }
-        None
-    }
-
     pub fn is_toggle_button_hit(l_param: LPARAM) -> bool {
         let x = (l_param & 0xFFFF) as i16 as i32;
         let y = ((l_param >> 16) & 0xFFFF) as i16 as i32;
         x >= HUD_WIDTH - 34 && y <= 40
-    }
-
-    pub fn handle_left_down(&self, l_param: LPARAM) -> bool {
-        if Self::is_toggle_button_hit(l_param) {
-            return true;
-        }
-        unsafe {
-            ReleaseCapture();
-            SendMessageW(self.hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
-        }
-        false
-    }
-
-    pub fn show_context_menu(&self) {
-        unsafe {
-            let menu = CreatePopupMenu();
-            if menu == 0 {
-                return;
-            }
-            let open = to_wide("Open MrTypist");
-            let stats = to_wide("Show Stats");
-            let hide = to_wide("Hide HUD");
-            let reset = to_wide("Reset Session");
-            AppendMenuW(menu, MF_STRING, HUD_CMD_OPEN, open.as_ptr());
-            AppendMenuW(
-                menu,
-                MF_STRING | if self.show_stats { MF_CHECKED } else { 0 },
-                HUD_CMD_TOGGLE_STATS,
-                stats.as_ptr(),
-            );
-            AppendMenuW(menu, MF_STRING, HUD_CMD_HIDE, hide.as_ptr());
-            AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-            AppendMenuW(menu, MF_STRING, HUD_CMD_RESET, reset.as_ptr());
-
-            let mut pt = POINT::default();
-            GetCursorPos(&mut pt);
-            SetForegroundWindow(self.hwnd);
-            TrackPopupMenu(menu, TPM_RIGHTBUTTON, pt.x, pt.y, 0, self.hwnd, std::ptr::null());
-            DestroyMenu(menu);
-        }
     }
 
     pub fn render(&mut self, stats: &TypingStats, palette: Palette, show_stats: bool, opacity: f64) {
@@ -356,11 +269,86 @@ impl Drop for HudWindow {
     }
 }
 
-pub fn default_hud_proc(hwnd: HWND, msg: UINT, w_param: WPARAM, l_param: LPARAM) -> LRESULT {
-    let _ = (w_param, l_param);
-    match msg {
-        WM_LBUTTONDOWN | WM_RBUTTONUP | WM_EXITSIZEMOVE | WM_COMMAND => 0,
-        _ => unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) },
+impl HudWindow {
+    pub fn set_visible(&mut self, visible: bool) {
+        if self.visible == visible || self.hwnd == 0 {
+            return;
+        }
+        self.visible = visible;
+        unsafe {
+            ShowWindow(self.hwnd, if visible { SW_SHOW } else { SW_HIDE });
+        }
+    }
+
+    pub fn set_topmost(&mut self, topmost: bool) {
+        if self.topmost == topmost || self.hwnd == 0 {
+            return;
+        }
+        self.topmost = topmost;
+        unsafe {
+            SetWindowPos(
+                self.hwnd,
+                if topmost { HWND_TOPMOST } else { HWND_NOTOPMOST },
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+}
+
+/// Begins a native window drag without holding any application mutex.
+pub fn begin_drag(hwnd: HWND) {
+    unsafe {
+        ReleaseCapture();
+        SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+    }
+}
+
+/// Reads a window's screen position directly from its HWND.
+pub fn get_window_position(hwnd: HWND) -> Option<(f64, f64)> {
+    if hwnd == 0 {
+        return None;
+    }
+    let mut r = RECT::default();
+    unsafe {
+        if GetWindowRect(hwnd, &mut r) != 0 {
+            return Some((r.left as f64, r.top as f64));
+        }
+    }
+    None
+}
+
+/// Displays the HUD right-click context menu without holding any application mutex.
+pub fn show_context_menu(hwnd: HWND, show_stats: bool) {
+    unsafe {
+        let menu = CreatePopupMenu();
+        if menu == 0 {
+            return;
+        }
+        let open = to_wide("Open MrTypist");
+        let stats = to_wide("Show Stats");
+        let hide = to_wide("Hide HUD");
+        let reset = to_wide("Reset Session");
+        AppendMenuW(menu, MF_STRING, HUD_CMD_OPEN, open.as_ptr());
+        AppendMenuW(
+            menu,
+            MF_STRING | if show_stats { MF_CHECKED } else { 0 },
+            HUD_CMD_TOGGLE_STATS,
+            stats.as_ptr(),
+        );
+        AppendMenuW(menu, MF_STRING, HUD_CMD_HIDE, hide.as_ptr());
+        AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+        AppendMenuW(menu, MF_STRING, HUD_CMD_RESET, reset.as_ptr());
+
+        let mut pt = POINT::default();
+        GetCursorPos(&mut pt);
+        SetForegroundWindow(hwnd);
+        TrackPopupMenu(menu, TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, std::ptr::null());
+        PostMessageW(hwnd, WM_NULL, 0, 0);
+        DestroyMenu(menu);
     }
 }
 

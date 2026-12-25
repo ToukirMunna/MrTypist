@@ -1,13 +1,12 @@
 use crate::services::win32::hide_window;
 use crate::services::{Palette, SharedState};
 use crate::ui::analytics::AnalyticsView;
-use crate::ui::dashboard;
+use crate::ui::dashboard::{self, DashboardSnapshot};
 use crate::ui::hud_settings;
 use crate::ui::icons::{paint_nav_icon, NavIcon};
 use crate::ui::settings_view;
-use crate::ui::theme::{apply_palette, container_frame, format_int_commas, ThemeColors};
+use crate::ui::theme::{apply_palette, container_frame, ThemeColors};
 use crate::ui::typing_test::TypingTestView;
-use chrono::Local;
 use eframe::egui::{self, CornerRadius, Margin, RichText, Sense, Stroke, Vec2, ViewportCommand};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::sync::atomic::Ordering;
@@ -28,7 +27,7 @@ pub struct MrTypistApp {
     section: NavSection,
     test_view: TypingTestView,
     analytics_view: AnalyticsView,
-    today_summary: String,
+    dash_snap: DashboardSnapshot,
     last_summary_refresh: Instant,
     hwnd_captured: bool,
     start_minimized: bool,
@@ -38,13 +37,13 @@ impl MrTypistApp {
     pub fn new(shared: Arc<SharedState>, cc: &eframe::CreationContext<'_>, start_minimized: bool) -> Self {
         *shared.egui_ctx.lock().unwrap() = Some(cc.egui_ctx.clone());
         let analytics_view = AnalyticsView::new(&shared.storage);
-        let today_summary = load_today_summary(&shared);
+        let dash_snap = DashboardSnapshot::load(&shared.storage);
         Self {
             shared,
             section: NavSection::Dashboard,
             test_view: TypingTestView::new(),
             analytics_view,
-            today_summary,
+            dash_snap,
             last_summary_refresh: Instant::now(),
             hwnd_captured: false,
             start_minimized,
@@ -87,7 +86,7 @@ impl eframe::App for MrTypistApp {
         }
 
         if self.shared.show_main_requested.swap(false, Ordering::SeqCst) {
-            self.today_summary = load_today_summary(&self.shared);
+            self.dash_snap = DashboardSnapshot::load(&self.shared.storage);
         }
 
         let theme_mode = self.shared.settings.lock().unwrap().theme_mode;
@@ -96,11 +95,12 @@ impl eframe::App for MrTypistApp {
 
         self.test_view.tick(&self.shared.storage);
         let stats = *self.shared.latest_stats.lock().unwrap();
+        let is_paused = self.shared.tracking_paused.load(Ordering::Relaxed);
 
         if self.section == NavSection::Dashboard
-            && self.last_summary_refresh.elapsed() >= Duration::from_secs(5)
+            && self.last_summary_refresh.elapsed() >= Duration::from_secs(2)
         {
-            self.today_summary = load_today_summary(&self.shared);
+            self.dash_snap = DashboardSnapshot::load(&self.shared.storage);
             self.last_summary_refresh = Instant::now();
         }
 
@@ -134,7 +134,7 @@ impl eframe::App for MrTypistApp {
                             if target == NavSection::Analytics {
                                 self.analytics_view.load(&self.shared.storage);
                             } else if target == NavSection::Dashboard {
-                                self.today_summary = load_today_summary(&self.shared);
+                                self.dash_snap = DashboardSnapshot::load(&self.shared.storage);
                             }
                         }
                         ui.add_space(4.0);
@@ -161,9 +161,15 @@ impl eframe::App for MrTypistApp {
                             ui.add_space(6.0);
                             ui.horizontal(|ui| {
                                 let (rect, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
-                                ui.painter().circle_filled(rect.center(), 3.5, c.accent);
+                                let status_col = if is_paused { c.idle } else { c.accent };
+                                let status_txt = if is_paused {
+                                    "Background Tracker: Paused"
+                                } else {
+                                    "Background Tracker: Active"
+                                };
+                                ui.painter().circle_filled(rect.center(), 3.5, status_col);
                                 ui.label(
-                                    RichText::new("Background Tracker: Active")
+                                    RichText::new(status_txt)
                                         .size(10.5)
                                         .color(c.text_secondary),
                                 );
@@ -178,10 +184,40 @@ impl eframe::App for MrTypistApp {
             .frame(egui::Frame::NONE.fill(c.bg).inner_margin(Margin::symmetric(28, 22)))
             .show(ctx, |ui| match self.section {
                 NavSection::Dashboard => {
-                    let mut reset = false;
-                    dashboard::render(ui, c, &stats, &self.today_summary, &mut reset);
-                    if reset {
+                    let history: Vec<f32> = self
+                        .shared
+                        .wpm_history
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .copied()
+                        .collect();
+                    let daily_goal = self.shared.settings.lock().unwrap().daily_key_goal;
+                    let actions = dashboard::render(
+                        ui,
+                        c,
+                        &stats,
+                        &history,
+                        &self.dash_snap,
+                        is_paused,
+                        daily_goal,
+                    );
+                    if actions.reset_session {
                         self.shared.reset_session();
+                        self.dash_snap = DashboardSnapshot::load(&self.shared.storage);
+                    }
+                    if actions.toggle_pause {
+                        self.shared
+                            .tracking_paused
+                            .store(!is_paused, Ordering::Relaxed);
+                    }
+                    if actions.open_test {
+                        self.section = NavSection::Test;
+                    }
+                    if actions.goal_delta != 0 {
+                        let mut cfg = self.shared.settings.lock().unwrap();
+                        cfg.daily_key_goal = (cfg.daily_key_goal + actions.goal_delta).clamp(500, 100_000);
+                        cfg.save();
                     }
                 }
                 NavSection::Test => {
@@ -232,20 +268,4 @@ fn nav_button(
         if selected { c.text_primary } else { c.text_secondary },
     );
     resp.clicked()
-}
-
-fn load_today_summary(shared: &Arc<SharedState>) -> String {
-    let today = Local::now().format("%Y-%m-%d").to_string();
-    let list = shared.storage.get_recent_daily_stats(7);
-    match list.into_iter().find(|d| d.date == today) {
-        Some(stat) => {
-            let mins = stat.active_seconds / 60.0;
-            format!(
-                "Today: {} keys  |  {mins:.1} min active  |  Peak {:.0} WPM",
-                format_int_commas(stat.total_keys as i64),
-                stat.peak_wpm
-            )
-        }
-        None => "Today: 0 keys  |  0.0 min active  |  Peak 0 WPM".to_string(),
-    }
 }

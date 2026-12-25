@@ -15,6 +15,7 @@ pub struct AppSettings {
     pub hud_left: Option<f64>,
     pub hud_top: Option<f64>,
     pub minimize_to_tray: bool,
+    pub daily_key_goal: i32,
 }
 
 impl Default for AppSettings {
@@ -28,6 +29,7 @@ impl Default for AppSettings {
             hud_left: None,
             hud_top: None,
             minimize_to_tray: true,
+            daily_key_goal: 5000,
         }
     }
 }

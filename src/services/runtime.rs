@@ -1,23 +1,29 @@
 use crate::domain::{KeyCategory, TypingStats, TypingTracker};
 use crate::services::foreground_app::ForegroundAppService;
-use crate::services::hud::{HudWindow, HUD_CMD_HIDE, HUD_CMD_OPEN, HUD_CMD_RESET, HUD_CMD_TOGGLE_STATS};
+use crate::services::hud::{
+    self, HudWindow, HUD_CMD_HIDE, HUD_CMD_OPEN, HUD_CMD_RESET, HUD_CMD_TOGGLE_STATS,
+};
 use crate::services::keyboard_hook;
 use crate::services::settings::AppSettings;
 use crate::services::storage::StorageService;
 use crate::services::theme_service::Palette;
-use crate::services::tray::{TrayIcon, CMD_EXIT, CMD_OPEN_MAIN, CMD_TOGGLE_HUD, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_TRAY_CALLBACK};
+use crate::services::tray::{
+    self, TrayIcon, CMD_EXIT, CMD_OPEN_MAIN, CMD_TOGGLE_HUD, WM_LBUTTONDBLCLK, WM_RBUTTONUP,
+    WM_TRAY_CALLBACK,
+};
 use crate::services::win32::{
     restore_and_show_window, to_wide, DefWindowProcW, DispatchMessageW, GetCurrentThreadId,
     GetMessageW, GetModuleHandleW, KillTimer, PostMessageW, PostThreadMessageW, SetTimer,
     TranslateMessage, DWORD, HBRUSH, HCURSOR, HICON, HINSTANCE, HMENU, HWND, LPARAM, LRESULT, MSG,
     UINT, WPARAM,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 
+const WM_CLOSE: UINT = 0x0010;
 const WM_COMMAND: UINT = 0x0111;
 const WM_TIMER: UINT = 0x0113;
 const WM_QUIT: UINT = 0x0012;
@@ -52,6 +58,8 @@ pub struct SharedState {
     pub egui_ctx: Mutex<Option<eframe::egui::Context>>,
     pub show_main_requested: AtomicBool,
     pub quit_requested: AtomicBool,
+    pub tracking_paused: AtomicBool,
+    pub wpm_history: Mutex<VecDeque<f32>>,
     cursor: Mutex<PersistedCursor>,
 }
 
@@ -70,6 +78,8 @@ impl SharedState {
             egui_ctx: Mutex::new(None),
             show_main_requested: AtomicBool::new(false),
             quit_requested: AtomicBool::new(false),
+            tracking_paused: AtomicBool::new(false),
+            wpm_history: Mutex::new(VecDeque::with_capacity(120)),
             cursor: Mutex::new(PersistedCursor::default()),
         })
     }
@@ -95,12 +105,23 @@ impl SharedState {
     }
 
     pub fn request_quit(&self) {
-        self.quit_requested.store(true, Ordering::SeqCst);
+        if self.quit_requested.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        // Release the global keyboard hook immediately so input/Explorer is never stalled.
+        keyboard_hook::uninstall();
         self.flush_to_db();
         self.settings.lock().unwrap().save();
+
+        let main_hwnd = self.main_hwnd.load(Ordering::Relaxed);
         if let Some(ctx) = self.egui_ctx.lock().unwrap().as_ref() {
             ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Close);
             ctx.request_repaint();
+        }
+        if main_hwnd != 0 {
+            unsafe {
+                PostMessageW(main_hwnd, WM_CLOSE, 0, 0);
+            }
         }
     }
 
@@ -111,6 +132,7 @@ impl SharedState {
             tr.get_stats()
         };
         *self.latest_stats.lock().unwrap() = stats;
+        self.wpm_history.lock().unwrap().clear();
         self.notify_hud_changed();
     }
 
@@ -175,6 +197,7 @@ struct BgContext {
     tray: Option<TrayIcon>,
     hud: Option<HudWindow>,
     last_hud_render_active: bool,
+    tick_count: u32,
 }
 
 static BG_CTX: OnceLock<Mutex<Option<BgContext>>> = OnceLock::new();
@@ -222,10 +245,14 @@ impl BackgroundRuntime {
                 tray: Some(tray),
                 hud: Some(hud),
                 last_hud_render_active: false,
+                tick_count: 0,
             });
 
             let s_hook = Arc::clone(&s);
             keyboard_hook::install(move |cat: KeyCategory| {
+                if s_hook.tracking_paused.load(Ordering::Relaxed) {
+                    return;
+                }
                 s_hook.tracker.lock().unwrap().record_keystroke(cat);
                 let app = s_hook.fg_app.lock().unwrap().active_app_name();
                 *s_hook.pending_app_keys.lock().unwrap().entry(app).or_insert(0) += 1;
@@ -276,6 +303,18 @@ fn sync_hud_and_tray(force_render: bool) {
     let stats = ctx.shared.tracker.lock().unwrap().get_stats();
     *ctx.shared.latest_stats.lock().unwrap() = stats;
 
+    ctx.tick_count = ctx.tick_count.wrapping_add(1);
+    if !force_render
+        && ctx.tick_count % 5 == 0
+        && !ctx.shared.tracking_paused.load(Ordering::Relaxed)
+    {
+        let mut hist = ctx.shared.wpm_history.lock().unwrap();
+        if hist.len() >= 120 {
+            hist.pop_front();
+        }
+        hist.push_back(stats.live_wpm as f32);
+    }
+
     let (enabled, show_stats, topmost, opacity, theme_mode) = {
         let cfg = ctx.shared.settings.lock().unwrap();
         (cfg.hud_enabled, cfg.hud_show_stats, cfg.hud_topmost, cfg.hud_opacity, cfg.theme_mode)
@@ -302,14 +341,18 @@ fn sync_hud_and_tray(force_render: bool) {
     ctx.last_hud_render_active = is_active;
 }
 
+fn get_shared() -> Option<Arc<SharedState>> {
+    bg_slot().lock().unwrap().as_ref().map(|c| Arc::clone(&c.shared))
+}
+
 extern "system" fn msg_wnd_proc(hwnd: HWND, msg: UINT, w_param: WPARAM, l_param: LPARAM) -> LRESULT {
     match msg {
         WM_TIMER => {
             if w_param == TIMER_UI_TICK {
                 sync_hud_and_tray(false);
             } else if w_param == TIMER_FLUSH_DB {
-                if let Some(ctx) = bg_slot().lock().unwrap().as_ref() {
-                    ctx.shared.flush_to_db();
+                if let Some(shared) = get_shared() {
+                    shared.flush_to_db();
                 }
             }
             0
@@ -321,22 +364,18 @@ extern "system" fn msg_wnd_proc(hwnd: HWND, msg: UINT, w_param: WPARAM, l_param:
         WM_TRAY_CALLBACK => {
             let ev = l_param as usize;
             if ev == WM_LBUTTONDBLCLK {
-                if let Some(ctx) = bg_slot().lock().unwrap().as_ref() {
-                    ctx.shared.request_show_main();
+                if let Some(shared) = get_shared() {
+                    shared.request_show_main();
                 }
             } else if ev == WM_RBUTTONUP {
-                if let Some(ctx) = bg_slot().lock().unwrap().as_ref() {
-                    if let Some(tray) = ctx.tray.as_ref() {
-                        tray.show_context_menu();
-                    }
-                }
+                // MUST NOT hold bg_slot() mutex across modal TrackPopupMenu loop!
+                tray::show_context_menu(hwnd);
             }
             0
         }
         WM_COMMAND => {
             let cmd = w_param & 0xFFFF;
-            let shared_opt = bg_slot().lock().unwrap().as_ref().map(|c| Arc::clone(&c.shared));
-            if let Some(shared) = shared_opt {
+            if let Some(shared) = get_shared() {
                 match cmd {
                     CMD_OPEN_MAIN => shared.request_show_main(),
                     CMD_TOGGLE_HUD => {
@@ -360,31 +399,22 @@ extern "system" fn msg_wnd_proc(hwnd: HWND, msg: UINT, w_param: WPARAM, l_param:
 extern "system" fn hud_wnd_proc(hwnd: HWND, msg: UINT, w_param: WPARAM, l_param: LPARAM) -> LRESULT {
     match msg {
         WM_LBUTTONDOWN => {
-            let toggled = {
-                let guard = bg_slot().lock().unwrap();
-                guard
-                    .as_ref()
-                    .and_then(|c| c.hud.as_ref())
-                    .map(|h| h.handle_left_down(l_param))
-                    .unwrap_or(false)
-            };
-            if toggled {
-                if let Some(shared) = bg_slot().lock().unwrap().as_ref().map(|c| Arc::clone(&c.shared)) {
+            if HudWindow::is_toggle_button_hit(l_param) {
+                if let Some(shared) = get_shared() {
                     let mut cfg = shared.settings.lock().unwrap();
                     cfg.hud_show_stats = !cfg.hud_show_stats;
                     cfg.save();
                 }
                 sync_hud_and_tray(true);
+            } else {
+                // MUST NOT hold bg_slot() mutex across modal drag loop!
+                hud::begin_drag(hwnd);
             }
             0
         }
         WM_EXITSIZEMOVE => {
-            let pos = {
-                let guard = bg_slot().lock().unwrap();
-                guard.as_ref().and_then(|c| c.hud.as_ref()).and_then(|h| h.get_position())
-            };
-            if let Some((x, y)) = pos {
-                if let Some(shared) = bg_slot().lock().unwrap().as_ref().map(|c| Arc::clone(&c.shared)) {
+            if let Some((x, y)) = hud::get_window_position(hwnd) {
+                if let Some(shared) = get_shared() {
                     let mut cfg = shared.settings.lock().unwrap();
                     cfg.hud_left = Some(x);
                     cfg.hud_top = Some(y);
@@ -394,15 +424,16 @@ extern "system" fn hud_wnd_proc(hwnd: HWND, msg: UINT, w_param: WPARAM, l_param:
             0
         }
         WM_RBUTTONUP_MSG => {
-            if let Some(hud) = bg_slot().lock().unwrap().as_ref().and_then(|c| c.hud.as_ref()) {
-                hud.show_context_menu();
-            }
+            let show_stats = get_shared()
+                .map(|s| s.settings.lock().unwrap().hud_show_stats)
+                .unwrap_or(true);
+            // MUST NOT hold bg_slot() mutex across modal TrackPopupMenu loop!
+            hud::show_context_menu(hwnd, show_stats);
             0
         }
         WM_COMMAND => {
             let cmd = w_param & 0xFFFF;
-            let shared_opt = bg_slot().lock().unwrap().as_ref().map(|c| Arc::clone(&c.shared));
-            if let Some(shared) = shared_opt {
+            if let Some(shared) = get_shared() {
                 match cmd {
                     HUD_CMD_OPEN => shared.request_show_main(),
                     HUD_CMD_TOGGLE_STATS => {

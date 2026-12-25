@@ -1,7 +1,7 @@
 use crate::domain::KeyCategory;
 use crate::services::win32::{DWORD, GetModuleHandleW, HMODULE, LPARAM, LRESULT, WPARAM};
 use std::collections::HashSet;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 const WH_KEYBOARD_LL: i32 = 13;
 const WM_KEYDOWN: WPARAM = 0x0100;
@@ -20,7 +20,7 @@ struct KbdLlHookStruct {
     dw_extra_info: usize,
 }
 
-type HookCallbackFn = Box<dyn Fn(KeyCategory) + Send + Sync>;
+type HookCallbackFn = Arc<dyn Fn(KeyCategory) + Send + Sync>;
 
 struct HookState {
     pressed: HashSet<u32>,
@@ -54,7 +54,7 @@ where
         *guard = Some(HookState {
             pressed: HashSet::new(),
             hook_handle: handle,
-            callback: Box::new(callback),
+            callback: Arc::new(callback),
         });
         true
     }
@@ -71,8 +71,7 @@ pub fn uninstall() {
 
 extern "system" fn hook_proc(n_code: i32, w_param: WPARAM, l_param: LPARAM) -> LRESULT {
     let mut next_hook = 0isize;
-    let mut emit: Option<KeyCategory> = None;
-    let mut cb_ptr: Option<*const HookCallbackFn> = None;
+    let mut emit: Option<(KeyCategory, HookCallbackFn)> = None;
 
     if n_code >= 0 && l_param != 0 {
         let kbd = unsafe { &*(l_param as *const KbdLlHookStruct) };
@@ -82,13 +81,15 @@ extern "system" fn hook_proc(n_code: i32, w_param: WPARAM, l_param: LPARAM) -> L
             if let Some(st) = guard.as_mut() {
                 next_hook = st.hook_handle;
                 if w_param == WM_KEYDOWN || w_param == WM_SYSKEYDOWN {
-                    if vk == VK_PACKET {
-                        emit = Some(KeyCategory::Letter);
+                    let cat = if vk == VK_PACKET {
+                        Some(KeyCategory::Letter)
                     } else if st.pressed.insert(vk) {
-                        emit = classify_key(vk);
-                    }
-                    if emit.is_some() {
-                        cb_ptr = Some(&st.callback as *const HookCallbackFn);
+                        classify_key(vk)
+                    } else {
+                        None
+                    };
+                    if let Some(cat) = cat {
+                        emit = Some((cat, Arc::clone(&st.callback)));
                     }
                 } else if w_param == WM_KEYUP || w_param == WM_SYSKEYUP {
                     st.pressed.remove(&vk);
@@ -97,14 +98,8 @@ extern "system" fn hook_proc(n_code: i32, w_param: WPARAM, l_param: LPARAM) -> L
         }
     }
 
-    // Invoke outside lock only if we have a safe clone/guard — wait: re-borrow safely with arc or lock.
-    let _ = cb_ptr;
-    if let Some(cat) = emit {
-        if let Ok(guard) = state_slot().lock() {
-            if let Some(st) = guard.as_ref() {
-                (st.callback)(cat);
-            }
-        }
+    if let Some((cat, cb)) = emit {
+        cb(cat);
     }
 
     unsafe { CallNextHookEx(next_hook, n_code, w_param, l_param) }
